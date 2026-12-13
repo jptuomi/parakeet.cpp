@@ -67,8 +67,11 @@ One 22 s English clip, parakeet-tdt-0.6b-v2. Time is mel + encoder + decoder, mo
 |---|---|---|---|---|
 | Intel i5-11400F (AVX-512) | 729–795 ms | 716–768 ms | 822–840 ms | 1 187–1 268 ms |
 | Apple M5 | 465–510 ms | 496–549 ms | 1 277–1 350 ms | 1 015–1 088 ms |
+| Intel i5-8250U (AVX2, 2017 laptop) | 2 129–2 155 ms | **1 721–1 729 ms** | not measured | not measured |
 
-On desktop CPUs the fork is as fast as upstream, not faster: the encoder takes nearly all the time and is the same code. With 6 threads on the i5 all three scale the same way (upstream 564–601 ms, fork 567–593 ms, transcribe.cpp 676–689 ms).
+On the two recent desktop CPUs the fork is as fast as upstream, not faster: the encoder takes nearly all the time and its quantized matrix products are the same code. With 6 threads on the i5-11400F all three scale the same way (upstream 564–601 ms, fork 567–593 ms, transcribe.cpp 676–689 ms).
+
+On the older laptop the fork is about 1.25 times faster, and 1.3 times with all 8 hardware threads (upstream 2 042–2 076 ms, fork 1 579–1 587 ms). The text is identical. That row was measured 2026-12-13 on Pop!_OS 24.04 with GCC and `-march=native`.
 
 **Phones** (times real time, higher is better; measured inside the app)
 
