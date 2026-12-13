@@ -534,6 +534,12 @@ static inline void ggml_thread_cpu_relax(void) {
 static inline void ggml_thread_cpu_relax(void) {
     _mm_pause();
 }
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+// MSVC defines _M_X64 / _M_IX86, not __x86_64__: without this branch the
+// relax is empty there and waiting threads spin without a pause.
+static inline void ggml_thread_cpu_relax(void) {
+    YieldProcessor();
+}
 #elif defined(__riscv)
 static inline void ggml_thread_cpu_relax(void) {
     #ifdef __riscv_zihintpause
@@ -546,6 +552,10 @@ static inline void ggml_thread_cpu_relax(void) {
 #else
 static inline void ggml_thread_cpu_relax(void) {;}
 #endif
+
+// pause-spins in ggml_barrier() before a waiter yields its core: large enough
+// that a barrier where everyone is arriving never yields
+#define GGML_BARRIER_SPIN_BEFORE_YIELD 4096
 
 //
 // NUMA support
@@ -605,9 +615,18 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
-    // wait for other threads
+    // wait for other threads. A pause does not give up the core: with more
+    // threads than free cores, waiters would spin through their whole time
+    // slice while the thread they wait for is not running. After a bounded
+    // spin they yield instead.
+    int spin = 0;
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
-        ggml_thread_cpu_relax();
+        if (++spin < GGML_BARRIER_SPIN_BEFORE_YIELD) {
+            ggml_thread_cpu_relax();
+        } else {
+            sched_yield();
+            spin = 0;
+        }
     }
 
     // exit barrier (full seq-cst fence)
