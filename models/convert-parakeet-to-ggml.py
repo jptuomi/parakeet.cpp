@@ -9,7 +9,7 @@
 #   - tokenizer files
 #
 # This script extracts the NeMo archive, loads the model weights and configuration,
-# and saves them in ggml format compatible with whisper.cpp.
+# and saves them in the ggml format this library reads.
 #
 
 import torch
