@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# This script downloads Whisper VAD model files that have already been converted
+# This script downloads Silero VAD model files that have already been converted
 # to ggml format. This way you don't have to convert them yourself.
 
 src="https://huggingface.co/ggml-org/whisper-vad"
@@ -29,7 +29,7 @@ esac
 
 models_path="${2:-$default_download_path}"
 
-# Whisper VAD models
+# Silero VAD models
 models="silero-v5.1.2 silero-v6.2.0"
 
 # list available models
@@ -86,20 +86,14 @@ fi
 
 if [ $? -ne 0 ]; then
     printf "Failed to download ggml model %s \n" "$model"
-    printf "Please try again later or download the original Whisper model files and convert them yourself.\n"
+    printf "Please try again later or download the original Silero model files and convert them yourself.\n"
     exit 1
 fi
 
-# Check if 'whisper-cli' is available in the system PATH
-if command -v whisper-cli >/dev/null 2>&1; then
-    # If found, use 'whisper-cli' (relying on PATH resolution)
-    whisper_cmd="whisper-cli"
-else
-    # If not found, use the local build version
-    whisper_cmd="./build/bin/whisper-cli"
-fi
+# Use the locally built example
+vad_cmd="./build/bin/parakeet-vad-speech-segments"
 
 printf "Done! Model '%s' saved in '%s/ggml-%s.bin'\n" "$model" "$models_path" "$model"
 printf "You can now use it like this:\n\n"
-printf "  $ %s -vm %s/ggml-%s.bin --vad -f samples/jfk.wav -m models/ggml-base.en.bin\n" "$whisper_cmd" "$models_path" "$model"
+printf "  $ %s --vad-model %s/ggml-%s.bin --file samples/jfk.wav\n" "$vad_cmd" "$models_path" "$model"
 printf "\n"

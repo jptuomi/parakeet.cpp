@@ -69,23 +69,16 @@ PowerShell -NoProfile -ExecutionPolicy Bypass -Command "Start-BitsTransfer -Sour
 
 if %ERRORLEVEL% neq 0 (
   echo Failed to download ggml model %model%
-  echo Please try again later or download the original Whisper model files and convert them yourself.
+  echo Please try again later or download the original Silero model files and convert them yourself.
   goto :eof
 )
 
-rem Check if 'whisper-cli' is available in the system PATH
-where whisper-cli >nul 2>&1
-if %ERRORLEVEL%==0 (
-  rem If found, suggest 'whisper-cli' (relying on PATH resolution)
-  set "whisper_cmd=whisper-cli"
-) else (
-  rem If not found, suggest the local build version
-  set "whisper_cmd=%root_path%\build\bin\Release\whisper-cli.exe"
-)
+rem Use the locally built example
+set "vad_cmd=%root_path%\build\bin\Release\parakeet-vad-speech-segments.exe"
 
 echo Done! Model %model% saved in %models_path%\ggml-%model%.bin
 echo You can now use it like this:
-echo %whisper_cmd% -vm %models_path%\ggml-%model%.bin --vad -m models/ggml-base.en.bin -f samples\jfk.wav
+echo %vad_cmd% --vad-model %models_path%\ggml-%model%.bin --file samples\jfk.wav
 
 goto :eof
 

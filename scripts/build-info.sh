@@ -24,7 +24,7 @@ if out=$($CC -dumpmachine); then
     build_target=$out
 fi
 
-echo "int WHISPER_BUILD_NUMBER = ${build_number};"
-echo "char const *WHISPER_COMMIT = \"${build_commit}\";"
-echo "char const *WHISPER_COMPILER = \"${build_compiler}\";"
-echo "char const *WHISPER_BUILD_TARGET = \"${build_target}\";"
+echo "int PARAKEET_BUILD_NUMBER = ${build_number};"
+echo "char const *PARAKEET_COMMIT = \"${build_commit}\";"
+echo "char const *PARAKEET_COMPILER = \"${build_compiler}\";"
+echo "char const *PARAKEET_BUILD_TARGET = \"${build_target}\";"
