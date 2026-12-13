@@ -1050,6 +1050,11 @@ std::unique_ptr<vk_queue> ggml_vk_create_queue(vk_device& device, uint32_t queue
     }
 
     h->queue = device->device.getQueue2(queue_info2);
+#if defined(__ANDROID__)
+    if (!h->queue && !device->has_internally_synchronized_queues) {
+        h->queue = device->device.getQueue(queue_family_index, queue_index); // Mali: getQueue2 may give NULL
+    }
+#endif
     h->device = device;
     // Avoid concurrent submissions on NVIDIA due to driver bug.
     if (device->vendor_id == VK_VENDOR_ID_NVIDIA) {
@@ -4744,6 +4749,11 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->device_fault = device->device_fault && fault_features.deviceFault;
 
         device->has_internally_synchronized_queues = internally_synchronized_queues_features.internallySynchronizedQueues;
+#if defined(__ANDROID__)
+        if (device->properties.vendorID == 0x13B5) { // Mali: getQueue2 gives NULL
+            device->has_internally_synchronized_queues = false;
+        }
+#endif
 
         // Build queue create infos only after querying whether internally synchronized queues are enabled.
         // getQueue2() later uses the same flag, so creation/retrieval must stay consistent.
@@ -4794,6 +4804,15 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->shader_int64 = device_features2.features.shaderInt64;
         device->buffer_device_address = vk12_features.bufferDeviceAddress;
         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
+#if defined(__ANDROID__)
+        // Vulkan 1.1 devices: these are extensions there, not core
+        if (device->buffer_device_address && device->properties.apiVersion < VK_API_VERSION_1_2) {
+            device_extensions.push_back("VK_KHR_buffer_device_address");
+        }
+        if (vk12_features.timelineSemaphore && device->properties.apiVersion < VK_API_VERSION_1_2) {
+            device_extensions.push_back("VK_KHR_timeline_semaphore");
+        }
+#endif
 
         if (device->subgroup_size_control) {
             device->subgroup_min_size = subgroup_size_control_props.minSubgroupSize;
@@ -4921,7 +4940,13 @@ vk_device ggml_vk_get_device(size_t idx) {
             throw std::runtime_error("Unsupported device");
         }
 
-        device_extensions.push_back("VK_KHR_16bit_storage");
+#if defined(__ANDROID__)
+        // core since 1.1; Mali refuses it as an extension
+        if (device->properties.apiVersion < VK_API_VERSION_1_1)
+#endif
+        {
+            device_extensions.push_back("VK_KHR_16bit_storage");
+        }
 
 #ifdef GGML_VULKAN_VALIDATE
         device_extensions.push_back("VK_KHR_shader_non_semantic_info");
@@ -5044,6 +5069,13 @@ vk_device ggml_vk_get_device(size_t idx) {
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
+#if defined(__ANDROID__)
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(device->device); // device-level fns
+        if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress) {
+            GGML_LOG_WARN("ggml_vulkan: no vkGetBufferDeviceAddress, BDA off\n");
+            device->buffer_device_address = false;
+        }
+#endif
 
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
