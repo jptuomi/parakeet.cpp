@@ -105,9 +105,6 @@ option(WHISPER_BUILD_EXAMPLES "whisper: build examples"       ${WHISPER_STANDALO
 option(WHISPER_BUILD_SERVER   "whisper: build server example" ${WHISPER_STANDALONE})
 
 # 3rd party libs
-option(WHISPER_CURL "whisper: use libcurl to download model from an URL" OFF)
-option(WHISPER_SDL2 "whisper: support for libSDL2" OFF)
-
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     option(WHISPER_COMMON_FFMPEG "whisper: examples link with ffmpeg libs in order to decode more audio formats" OFF)
 endif()

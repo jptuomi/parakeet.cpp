@@ -4,16 +4,6 @@ find_package(Threads REQUIRED)
 
 # third-party
 
-if (WHISPER_SDL2)
-    # SDL2
-    find_package(SDL2 REQUIRED)
-
-    string(STRIP "${SDL2_LIBRARIES}" SDL2_LIBRARIES)
-
-    message(STATUS "SDL2_INCLUDE_DIRS = ${SDL2_INCLUDE_DIRS}")
-    message(STATUS "SDL2_LIBRARIES    = ${SDL2_LIBRARIES}")
-endif()
-
 # common
 
 set(TARGET common)
@@ -54,8 +44,6 @@ add_library(${TARGET} STATIC
     common-ggml.cpp
     common-whisper.h
     common-whisper.cpp
-    grammar-parser.h
-    grammar-parser.cpp
     ${COMMON_SOURCES_FFMPEG}
     )
 
@@ -66,62 +54,10 @@ target_link_libraries(${TARGET} PRIVATE whisper ${COMMON_EXTRA_LIBS} ${CMAKE_DL_
 set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
 
-if (WHISPER_SDL2)
-    # common-sdl
-
-    set(TARGET common-sdl)
-
-    add_library(${TARGET} STATIC
-        common-sdl.h
-        common-sdl.cpp
-        )
-
-    include(DefaultTargetOptions)
-
-    target_include_directories(${TARGET} PUBLIC  ${SDL2_INCLUDE_DIRS})
-    target_link_libraries     (${TARGET} PRIVATE ${SDL2_LIBRARIES})
-
-    set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
-endif()
-
-# add json lib
-add_library(json_cpp INTERFACE)
-target_include_directories(json_cpp INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-
 # examples
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
-if (EMSCRIPTEN)
-    add_subdirectory(whisper.wasm)
-    add_subdirectory(stream.wasm)
-    add_subdirectory(command.wasm)
-    add_subdirectory(bench.wasm)
-    add_subdirectory(wchess)
-elseif(CMAKE_JS_VERSION)
-    add_subdirectory(addon.node)
-else()
-    add_subdirectory(cli)
-    add_subdirectory(bench)
-    add_subdirectory(server)
-    add_subdirectory(quantize)
-    add_subdirectory(vad-speech-segments)
-    add_subdirectory(parakeet-cli)
-    add_subdirectory(parakeet-quantize)
-    if (WHISPER_SDL2)
-        add_subdirectory(stream)
-        add_subdirectory(command)
-        add_subdirectory(talk-llama)
-        add_subdirectory(lsp)
-        if (GGML_SYCL)
-            add_subdirectory(sycl)
-        endif()
-    endif (WHISPER_SDL2)
-
-    add_subdirectory(deprecation-warning)
-endif()
-
-if (WHISPER_SDL2)
-    add_subdirectory(wchess)
-endif (WHISPER_SDL2)
+add_subdirectory(vad-speech-segments)
+add_subdirectory(parakeet-cli)
+add_subdirectory(parakeet-quantize)
