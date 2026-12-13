@@ -34,6 +34,17 @@ Add `-DGGML_VULKAN=ON` or `-DGGML_CUDA=ON` for a GPU; Metal is on by default on 
 
 `GGML_LLAMAFILE=ON` matters: without it the f32 matrix products in the encoder take the slow path on CPU.
 
+### One binary for many x86 CPUs
+
+A build with `-march=native` does not run on older CPUs, and a build for plain AVX2 leaves newer ones slow. ggml can instead build the CPU backend once per CPU generation and pick one when the program starts:
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_LLAMAFILE=ON -DGGML_NATIVE=OFF \
+      -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
+```
+
+The `libggml-cpu-*` libraries must then ship next to the program. On the i5-11400F (22 s clip, 4 threads) that build takes 716–719 ms, the same as `-march=native` (714–721 ms), against 1 056–1 061 ms for a build fixed to AVX2. Run under Intel SDE it picks the matching library for Nehalem, Sandy Bridge, Haswell, Skylake and Alder Lake, and gives the same text on each.
+
 ## What the fork changes
 
 Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
