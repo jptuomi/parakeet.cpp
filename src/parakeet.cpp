@@ -1552,51 +1552,80 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
     ggml_set_name(mel, "mel");
     ggml_set_input(mel);
 
-    // [freq, time, channels, batch]
-    struct ggml_tensor * cur = ggml_conv_2d(ctx0, model.enc_pre_conv_0_w, mel, 2, 2, 1, 1, 1, 1);
-    cur = ggml_add(ctx0, cur, model.enc_pre_conv_0_b);
+    // The subsampling runs channels-first ([chan, freq, time]). The pointwise
+    // convolutions are then plain F32 matrix multiplications over the channels,
+    // and the depthwise ones read the same memory through a channels-contiguous
+    // view, so no im2col or permute copies are needed between the layers.
+    const int64_t n_sub_chan = model.enc_pre_conv_0_w->ne[3];
+
+    // [chan, freq, time] -> view as [freq, time, chan] with the channels contiguous
+    auto to_whcn = [&](ggml_tensor * t) { return ggml_permute(ctx0, t, 2, 0, 1, 3); };
+    // [freq, time, chan] with the channels contiguous -> [chan, freq, time]
+    auto to_cwh  = [&](ggml_tensor * t) { return ggml_permute(ctx0, t, 1, 2, 0, 3); };
+    // bias [1, 1, chan] -> [chan, 1, 1]
+    auto bias_c  = [&](ggml_tensor * b) { return ggml_reshape_3d(ctx0, b, n_sub_chan, 1, 1); };
+    // depthwise kernel [kw, kh, 1, chan] -> the same shape with the channels contiguous
+    auto dw_kernel = [&](ggml_tensor * w) {
+        ggml_tensor * k = ggml_reshape_3d(ctx0, w, w->ne[0], w->ne[1], w->ne[3]);
+        k = ggml_cont(ctx0, ggml_permute(ctx0, k, 1, 2, 0, 3));         // [chan, kw, kh]
+        k = ggml_reshape_4d(ctx0, k, 1, k->ne[0], k->ne[1], k->ne[2]);  // [1, chan, kw, kh]
+        return ggml_permute(ctx0, k, 2, 3, 0, 1);                       // [kw, kh, 1, chan]
+    };
+    // pointwise conv: w [1, 1, chan_in, chan_out], x [chan_in, freq, time] -> [chan_out, freq, time]
+    auto pointwise = [&](ggml_tensor * w, ggml_tensor * x) {
+        ggml_tensor * y = ggml_mul_mat(ctx0,
+                ggml_reshape_2d(ctx0, w, w->ne[2], w->ne[3]),
+                ggml_reshape_2d(ctx0, x, x->ne[0], x->ne[1] * x->ne[2]));
+        return ggml_reshape_3d(ctx0, y, w->ne[3], x->ne[1], x->ne[2]);
+    };
+
+    // conv 0: one input channel, 3x3, stride 2 -> [chan, freq, time]
+    struct ggml_tensor * cur;
+    {
+        ggml_tensor * w   = model.enc_pre_conv_0_w;
+        ggml_tensor * col = ggml_im2col(ctx0, w, mel, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32); // [1, OH, OW, kw*kh]
+        cur = ggml_mul_mat(ctx0,
+                ggml_reshape_2d(ctx0, w, w->ne[0] * w->ne[1], w->ne[3]),
+                ggml_reshape_2d(ctx0, col, col->ne[0], col->ne[1] * col->ne[2]));
+        cur = ggml_reshape_3d(ctx0, cur, n_sub_chan, col->ne[1], col->ne[2]);
+    }
+    cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_0_b));
     ggml_set_name(cur, "pre_conv_0");
 
     cur = ggml_relu(ctx0, cur);
     ggml_set_name(cur, "pre_conv_0_relu");
 
-    // [freq, time, channels, batch]
-    cur = ggml_conv_2d_dw_direct(ctx0, model.enc_pre_conv_2_w, cur, 2, 2, 1, 1, 1, 1);
-    cur = ggml_add(ctx0, cur, model.enc_pre_conv_2_b);
+    cur = to_cwh(ggml_conv_2d_dw_direct(ctx0, dw_kernel(model.enc_pre_conv_2_w), to_whcn(cur), 2, 2, 1, 1, 1, 1));
+    cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_2_b));
     ggml_set_name(cur, "pre_conv_2");
 
-    // [freq, time, channels, batch]
-    cur = ggml_conv_2d(ctx0, model.enc_pre_conv_3_w, cur, 1, 1, 0, 0, 1, 1);
-    cur = ggml_add(ctx0, cur, model.enc_pre_conv_3_b);
+    cur = pointwise(model.enc_pre_conv_3_w, cur);
+    cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_3_b));
     ggml_set_name(cur, "pre_conv_3");
 
     cur = ggml_relu(ctx0, cur);
     ggml_set_name(cur, "pre_conv_3_relu");
 
-    // [freq, time, channels, batch]
-    cur = ggml_conv_2d_dw_direct(ctx0, model.enc_pre_conv_5_w, cur, 2, 2, 1, 1, 1, 1);
+    cur = to_cwh(ggml_conv_2d_dw_direct(ctx0, dw_kernel(model.enc_pre_conv_5_w), to_whcn(cur), 2, 2, 1, 1, 1, 1));
     ggml_set_name(cur, "pre_conv_5_direct");
-    cur = ggml_add(ctx0, cur, model.enc_pre_conv_5_b);
+    cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_5_b));
     ggml_set_name(cur, "pre_conv_5");
 
-    // [freq, time, channels, batch]
-    cur = ggml_conv_2d(ctx0, model.enc_pre_conv_6_w, cur, 1, 1, 0, 0, 1, 1);
-    cur = ggml_add(ctx0, cur, model.enc_pre_conv_6_b);
+    cur = pointwise(model.enc_pre_conv_6_w, cur);
+    cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_6_b));
     ggml_set_name(cur, "pre_conv_6");
 
     cur = ggml_relu(ctx0, cur);
     ggml_set_name(cur, "pre_conv_6_relu");
 
-    // [freq, time, chan]
-    cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
-    // [freq, chan, time]
-    cur = ggml_cont(ctx0, cur);
+    // [chan, freq, time] -> [freq, chan, time]
+    cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 1, 0, 2, 3));
 
     const int n_freq   = cur->ne[0]; // 16
     const int n_chan   = cur->ne[1]; // 256
     const int n_frames = cur->ne[2]; // time
 
-    // [freq, time, chan, batch] -> [(freq * chan), time]
+    // [freq, chan, time] -> [(freq * chan), time]
     cur = ggml_reshape_2d(ctx0, cur, n_freq * n_chan, n_frames);
 
     cur = ggml_mul_mat(ctx0, model.enc_pre_out_w, cur);
