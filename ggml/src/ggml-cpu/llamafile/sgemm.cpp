@@ -571,10 +571,44 @@ class tinyBLAS {
         : params(params), A(A), B(B), C(C), k(k), lda(lda), ldb(ldb), ldc(ldc) {
     }
 
+    // plain f32 can finish the rows and the inner dimension that do not fill a
+    // tile or a vector; the other types keep the old size requirements.
+    static constexpr bool F32 = std::is_same_v<TA, float> && std::is_same_v<TB, float> && std::is_same_v<TC, float>;
+
     bool matmul(int64_t m, int64_t n) {
+        if constexpr (F32) {
+            const int64_t mt = m % 4;
+            if (mt == 0) {
+                return matmul_tiles(m, n);
+            }
+            if (m < 4 || !matmul_tiles(m - mt, n)) {
+                return false;
+            }
+            // the last m % 4 rows: at most three, so one thread does them
+            if (params->ith == 0) {
+                for (int64_t ii = m - mt; ii < m; ++ii) {
+                    int64_t jj = 0;
+                    for (; jj + 4 <= n; jj += 4) {
+                        gemm_bloc<1, 4>(ii, jj);
+                    }
+                    for (; jj < n; ++jj) {
+                        gemm_bloc<1, 1>(ii, jj);
+                    }
+                }
+            }
+            return true;
+        } else {
+            return matmul_tiles(m, n);
+        }
+    }
+
+  private:
+    bool matmul_tiles(int64_t m, int64_t n) {
 #if !defined(__AVX__) && !defined(__AVX2__) && !defined(__AVX512F__)
-        if (k % KN != 0)
-            return false;
+        if constexpr (!F32) {
+            if (k % KN != 0)
+                return false;
+        }
 #endif
         // compute RM for only need tile with size RM&RM-1
 #if VECTOR_REGISTERS == 32
@@ -674,6 +708,15 @@ class tinyBLAS {
         for (int64_t j = 0; j < RN; ++j)
             for (int64_t i = 0; i < RM; ++i)
                 C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
+#if !defined(__AVX__) && !defined(__AVX2__) && !defined(__AVX512F__)
+        if constexpr (F32) {
+            // the last k % KN elements, one at a time
+            for (int64_t l = k - k % KN; l < k; ++l)
+                for (int64_t j = 0; j < RN; ++j)
+                    for (int64_t i = 0; i < RM; ++i)
+                        C[ldc * (jj + j) + (ii + i)] += A[lda * (ii + i) + l] * B[ldb * (jj + j) + l];
+        }
+#endif
     }
 
     template <int RM, int RN, int BM>
