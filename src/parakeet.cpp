@@ -1881,20 +1881,17 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
                     const auto n_frame    = rel_pos_scores->ne[1];
                     const auto n_head_cur = rel_pos_scores->ne[2];
 
-                    rel_pos_scores = ggml_pad(ctx0, rel_pos_scores, 1, 0, 0, 0);
-                    rel_pos_scores = ggml_roll(ctx0, rel_pos_scores, 1, 0, 0, 0);
-
-                    rel_pos_scores = ggml_reshape_3d(ctx0, rel_pos_scores, n_frame, pos_window + 1, n_head_cur);
-                    ggml_format_name(rel_pos_scores, "enc_%d_attn_rel_pos_reshaped", il);
-
-                    int center = pos_window / 2;
-                    size_t offset = rel_pos_scores->nb[0] * (center+1);
+                    // Entry (k, q) of the shifted scores is position center + k - q
+                    // of query q. That is a view with a row stride one element
+                    // short of a row, so no padded copy is needed: the padded
+                    // column was never read.
+                    const int center = pos_window / 2;
 
                     rel_pos_scores = ggml_view_3d(ctx0, rel_pos_scores,
                                                   n_frame, n_frame, n_head_cur,
-                                                  (pos_window) * 4,
+                                                  (pos_window - 1) * rel_pos_scores->nb[0],
                                                   rel_pos_scores->nb[2],
-                                                  offset);
+                                                  center * rel_pos_scores->nb[0]);
 
                     ggml_format_name(rel_pos_scores, "enc_%d_attn_rel_pos_shifted", il);
 
