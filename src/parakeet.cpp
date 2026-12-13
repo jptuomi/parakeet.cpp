@@ -2896,6 +2896,22 @@ static void log_mel_spectrogram_worker_thread(
 
     const double eps = 5.960464477539063e-08;
 
+    // The mel filters are triangles: a few bins each out of n_fb. Blocks of
+    // four bins that are all zero add nothing to the sum, so only the blocks
+    // from the first to the last non-zero bin are visited. Same sums, in the
+    // same order.
+    const int k_unrolled_end = n_fb - 3 > 0 ? ((n_fb - 3 + 3) / 4) * 4 : 0;
+    std::vector<int> k_lo(mel.n_mel, k_unrolled_end);
+    std::vector<int> k_hi(mel.n_mel, 0);
+    for (int j = 0; j < mel.n_mel; j++) {
+        for (int k = 0; k < k_unrolled_end; k++) {
+            if (filters.data[j * n_fb + k] != 0.0f) {
+                k_lo[j] = std::min(k_lo[j], (k / 4) * 4);
+                k_hi[j] = (k / 4) * 4 + 4;
+            }
+        }
+    }
+
     // calculate FFT only when fft_in are not all zero
     for (; i < std::min(params.n_samples / params.frame_step + 1, mel.n_len); i += params.n_threads) {
         const int offset = i * params.frame_step;
@@ -2928,7 +2944,7 @@ static void log_mel_spectrogram_worker_thread(
             double sum = 0.0;
             // unroll loop (suggested by GH user @lunixbochs)
             int k = 0;
-            for (k = 0; k < n_fb - 3; k += 4) {
+            for (k = k_lo[j]; k < k_hi[j]; k += 4) {
                 sum +=
                         fft_out[k + 0] * filters.data[j * n_fb + k + 0] +
                         fft_out[k + 1] * filters.data[j * n_fb + k + 1] +
@@ -2936,7 +2952,7 @@ static void log_mel_spectrogram_worker_thread(
                         fft_out[k + 3] * filters.data[j * n_fb + k + 3];
             }
             // handle n_fb remainder
-            for (; k < n_fb; k++) {
+            for (k = k_unrolled_end; k < n_fb; k++) {
                 sum += fft_out[k] * filters.data[j * n_fb + k];
             }
 
