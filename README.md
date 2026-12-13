@@ -60,7 +60,7 @@ Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **ggml Vulkan:** runs on Mali (Android) without crashing. It is slower than the CPU there, so it is not worth using.
 - **ggml, MSVC:** with `GGML_CPU_ALL_VARIANTS`, a CPU with AVX-512 but without VBMI (Skylake-X, Cascade Lake) no longer loads a backend built with VBMI.
 
-On CPU the text is identical to upstream: 1 406 FLEURS test files (Swedish and English) on x86, 300 on Apple silicon, byte for byte. With the encoder on a GPU the text changes in about 1.5 % of files, because the decoder then runs on CPU arithmetic; word error rate is unchanged within noise (Swedish 6.82 → 6.86 %, English 4.90 → 4.89 % on Vulkan).
+On CPU the text is identical to upstream.
 
 ## Measurements
 
