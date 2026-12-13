@@ -1,7 +1,100 @@
 # parakeet.cpp
 
-Parakeet speech recognition and Silero voice activity detection in C/C++, on top of ggml.
+NVIDIA Parakeet TDT speech recognition and Silero voice activity detection in C/C++, on top of [ggml](https://github.com/ggml-org/ggml).
 
-This is a fork of [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and is released under the MIT licence (see `LICENSE`). The whisper models have been removed from the fork.
+This is a fork of [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6, which added Parakeet support in `src/parakeet.cpp`. The fork keeps that file and the Silero VAD, removes the Whisper models and everything that only served them, and makes the Parakeet path faster on GPUs and on phones.
 
-A full README follows.
+It is not affiliated with NVIDIA, with the whisper.cpp project, or with other projects named parakeet.cpp.
+
+## What is here
+
+- `src/parakeet.cpp`, `include/parakeet.h`: the Parakeet TDT model (encoder, prediction network, joint, greedy TDT decoding, token timestamps).
+- `src/parakeet-vad.cpp`, `include/parakeet-vad.h`: the Silero VAD (`parakeet_vad_*`), moved out of upstream's `whisper.cpp`.
+- `ggml/`: the tensor library, as vendored by whisper.cpp, with two small changes listed below.
+- `examples/parakeet-cli`, `examples/parakeet-quantize`, `examples/parakeet-vad-speech-segments`.
+- `models/convert-parakeet-to-ggml.py`: converts a `.nemo` checkpoint to the ggml format.
+- `build-xcframework.sh`: builds `parakeet.xcframework` for Apple platforms.
+
+One library, `parakeet`, holds both the model and the VAD.
+
+## Build and run
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_LLAMAFILE=ON
+cmake --build build -j
+
+# convert and quantize a model (needs the Python packages in models/requirements-parakeet.txt)
+python models/convert-parakeet-to-ggml.py --model parakeet-tdt-0.6b-v2.nemo --out-dir models --out-name parakeet-v2.bin
+./build/bin/parakeet-quantize models/parakeet-v2.bin models/parakeet-v2-q4_0.bin q4_0
+
+./build/bin/parakeet-cli -m models/parakeet-v2-q4_0.bin -t 4 audio.wav
+```
+
+Add `-DGGML_VULKAN=ON` or `-DGGML_CUDA=ON` for a GPU; Metal is on by default on Apple platforms. `-ng` in `parakeet-cli` forces the CPU. Input is 16 kHz mono WAV.
+
+`GGML_LLAMAFILE=ON` matters: without it the f32 matrix products in the encoder take the slow path on CPU.
+
+## What the fork changes
+
+Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
+
+- **Decoder on the CPU, also when the encoder runs on a GPU.** The prediction and joint networks run one small graph per step, hundreds per clip. On a GPU, dispatching each one costs more than computing it.
+- **Positional projections cached between encodes**, on the GPU when there is one.
+- **Relative position shift as a view** instead of a copy.
+- **A thread pool that lives across graph computes**, and that is put to sleep when a call returns, so idle threads do not keep spinning.
+- **Faster pre-encode on CPU**, contiguous Q for the attention content scores, and mel filters that skip their zero bins.
+- **ggml:** tinyBLAS takes f32 matrix products of any size. Waiting threads yield after a bounded spin, and pause on MSVC, where the spin-wait was an empty loop. This one follows a patch in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
+- **ggml Vulkan:** runs on Mali (Android) without crashing. It is slower than the CPU there, so it is not worth using.
+
+On CPU the text is identical to upstream: 1 406 FLEURS test files (Swedish and English) on x86, 300 on Apple silicon, byte for byte. With the encoder on a GPU the text changes in about 1.5 % of files, because the decoder then runs on CPU arithmetic; word error rate is unchanged within noise (Swedish 6.82 → 6.86 %, English 4.90 → 4.89 % on Vulkan).
+
+## Measurements
+
+One 22 s English clip, parakeet-tdt-0.6b-v2. Time is mel + encoder + decoder, model load excluded, average of five clips after a warm-up, three rounds; ranges show the spread between rounds. Measured 2026-12-13.
+
+"upstream" is whisper.cpp v1.9.6 (`96ec4d98`). "transcribe.cpp" is `fcdf11c` (release 0.6.0) with its own published GGUF models, so the quantization is not the same file format as ours: Q4_K_M and Q8_0 there, q4_0 here. Each project was built with its default flags for the machine (`-march=native` on x86).
+
+**Desktop GPU**
+
+| | upstream | this fork | transcribe.cpp |
+|---|---|---|---|
+| Apple M5, Metal | 164 ms | **108 ms** | 161 ms |
+| RTX 3060 Ti, Vulkan | 86–97 ms | **64–65 ms** | 107–108 ms |
+
+**Desktop CPU, 4 threads**
+
+| | upstream q4_0 | this fork q4_0 | transcribe.cpp Q4_K_M | transcribe.cpp Q8_0 |
+|---|---|---|---|---|
+| Intel i5-11400F (AVX-512) | 729–795 ms | 716–768 ms | 822–840 ms | 1 187–1 268 ms |
+| Apple M5 | 465–510 ms | 496–549 ms | 1 277–1 350 ms | 1 015–1 088 ms |
+
+On desktop CPUs the fork is as fast as upstream, not faster: the encoder takes nearly all the time and is the same code. With 6 threads on the i5 all three scale the same way (upstream 564–601 ms, fork 567–593 ms, transcribe.cpp 676–689 ms).
+
+**Phones** (times real time, higher is better; measured inside the app)
+
+| | upstream | this fork |
+|---|---|---|
+| iPhone 13 (A15), first run / sustained | 20× / 20× | 37× / 35× |
+| Galaxy A53 (Exynos 1280, 2 threads), first run / sustained | 4.4× / 3.2× | 7.5× / 6.9× |
+
+The iPhone baseline is the official v1.9.6 xcframework; the fork is built with `GGML_LLAMAFILE=ON`, so that row measures the flag and the code changes together.
+
+**When the cores are busy**
+
+| | upstream | this fork |
+|---|---|---|
+| Windows (MSVC), 8 threads on 6 cores, 2 clips | about 260 s | 15 s |
+| Linux, 6 threads on 4 cores, 2 clips | 26.4 s | 4.5 s |
+| CPU time burnt in the second after a call, 4 threads | 730 ms | 1 ms |
+
+The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
+
+Not measured: CUDA, AMD and Intel GPUs, x86 without AVX2, and energy on phones.
+
+## Relation to upstream
+
+The fork is rebased onto whisper.cpp releases. `src/parakeet.cpp` and `include/parakeet.h` stay at upstream's paths so that upstream changes to them apply. The VAD is a copy of the relevant parts of upstream's `src/whisper.cpp`; the header comment in `src/parakeet-vad.cpp` lists which parts, so that upstream fixes can be carried over.
+
+## Licence
+
+MIT, as whisper.cpp; see `LICENSE` and `AUTHORS`. Parakeet model weights are published by NVIDIA under CC BY 4.0 and are not part of this repository.
