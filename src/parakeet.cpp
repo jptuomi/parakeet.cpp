@@ -446,6 +446,9 @@ struct parakeet_state {
     ggml_threadpool_t threadpool           = nullptr;
     int               threadpool_n_threads = 0;
     void (*threadpool_free)(ggml_threadpool_t) = nullptr;
+    void (*threadpool_attach)(ggml_backend_t, ggml_threadpool_t) = nullptr;
+    ggml_backend_t    threadpool_backend   = nullptr;
+    bool              threadpool_attached  = false;
 
     // outputs from encoder stages
     struct ggml_tensor * enc_out     = nullptr;
@@ -3125,6 +3128,10 @@ static std::vector<parakeet_vocab::id> tokenize(const parakeet_vocab & vocab, co
 // the threads in the state instead; they are replaced when n_threads changes.
 static void parakeet_threadpool_set(parakeet_state & pstate, int n_threads) {
     if (pstate.threadpool && pstate.threadpool_n_threads == n_threads) {
+        if (!pstate.threadpool_attached) {
+            pstate.threadpool_attach(pstate.threadpool_backend, pstate.threadpool);
+            pstate.threadpool_attached = true;
+        }
         return;
     }
 
@@ -3155,9 +3162,28 @@ static void parakeet_threadpool_set(parakeet_state & pstate, int n_threads) {
         pstate.threadpool           = threadpool;
         pstate.threadpool_n_threads = n_threads;
         pstate.threadpool_free      = fn_free;
+        pstate.threadpool_attach    = fn_set;
+        pstate.threadpool_backend   = backend;
+        pstate.threadpool_attached  = true;
         break;
     }
 }
+
+// After a graph the threads keep polling for the next one for a while (about
+// a quarter of a second on x86), which is what makes the decoder's many small
+// graphs fast. When a call is over nothing more is coming: taking the pool off
+// the backend pauses it, so the threads sleep at once. The next compute puts
+// it back, see parakeet_threadpool_set().
+struct parakeet_threadpool_rest {
+    parakeet_state * pstate;
+    explicit parakeet_threadpool_rest(parakeet_state * pstate) : pstate(pstate) {}
+    ~parakeet_threadpool_rest() {
+        if (pstate && pstate->threadpool && pstate->threadpool_attached) {
+            pstate->threadpool_attach(pstate->threadpool_backend, nullptr);
+            pstate->threadpool_attached = false;
+        }
+    }
+};
 
 struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     parakeet_state * state = new parakeet_state;
@@ -3543,6 +3569,7 @@ int parakeet_set_mel(
 }
 
 int parakeet_encode_with_state(struct parakeet_context * ctx, struct parakeet_state * state, int offset, int n_threads) {
+    parakeet_threadpool_rest rest(state);
     if (!parakeet_encode_internal(*ctx, *state, offset, n_threads, nullptr, nullptr)) {
         PARAKEET_LOG_ERROR("%s: failed to eval\n", __func__);
         return -1;
@@ -3552,6 +3579,7 @@ int parakeet_encode_with_state(struct parakeet_context * ctx, struct parakeet_st
 }
 
 int parakeet_encode(struct parakeet_context * ctx, int offset, int n_threads) {
+    parakeet_threadpool_rest rest(ctx->state);
     if (!parakeet_encode_internal(*ctx, *ctx->state, offset, n_threads, nullptr, nullptr)) {
         PARAKEET_LOG_ERROR("%s: failed to eval\n", __func__);
         return -1;
@@ -3808,6 +3836,8 @@ int parakeet_full_with_state(
     struct parakeet_full_params   params,
                     const float * samples,
                            int    n_samples) {
+    parakeet_threadpool_rest rest(state);
+
     state->result_all.clear();
 
     if (params.no_context) {
@@ -3920,6 +3950,7 @@ int parakeet_chunk(
     struct parakeet_full_params   params,
                     const float * samples,
                             int   n_samples) {
+    parakeet_threadpool_rest rest(state);
 
     if (params.no_context) {
         parakeet_reset_state(state);
