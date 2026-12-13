@@ -58,20 +58,20 @@ One 22 s English clip, parakeet-tdt-0.6b-v2. Time is mel + encoder + decoder, mo
 
 | | upstream | this fork | transcribe.cpp |
 |---|---|---|---|
-| Apple M5, Metal | 164 ms | **108 ms** | 161 ms |
-| RTX 3060 Ti, Vulkan | 86–97 ms | **64–65 ms** | 107–108 ms |
+| Apple M5, Metal | 187–190 ms | **106–108 ms** | 161 ms |
+| RTX 3060 Ti, Vulkan | 88–90 ms | **64–65 ms** | 107–108 ms |
 
 **Desktop CPU, 4 threads**
 
 | | upstream q4_0 | this fork q4_0 | transcribe.cpp Q4_K_M | transcribe.cpp Q8_0 |
 |---|---|---|---|---|
-| Intel i5-11400F (AVX-512) | 729–795 ms | 716–768 ms | 822–840 ms | 1 187–1 268 ms |
-| Apple M5 | 465–510 ms | 496–549 ms | 1 277–1 350 ms | 1 015–1 088 ms |
+| Intel i5-11400F (AVX-512) | 944–973 ms | **744–782 ms** | 822–840 ms | 1 187–1 268 ms |
+| Apple M5 | 483–514 ms | **423–451 ms** | 1 277–1 350 ms | 1 015–1 088 ms |
 | Intel i5-8250U (AVX2, 2017 laptop) | 2 129–2 155 ms | **1 721–1 729 ms** | not measured | not measured |
 
-On the two recent desktop CPUs the fork is as fast as upstream, not faster: the encoder takes nearly all the time and its quantized matrix products are the same code. With 6 threads on the i5-11400F all three scale the same way (upstream 564–601 ms, fork 567–593 ms, transcribe.cpp 676–689 ms).
+On x86 the fork is about 1.25 times faster than upstream on both machines, and about 1.1 times on the M5. The quantized matrix products, which take three quarters of the time, are the same code; the gain is in everything around them. With 6 threads on the i5-11400F: upstream 741–746 ms, fork 581–589 ms, transcribe.cpp 676–689 ms. With all 8 hardware threads on the i5-8250U: upstream 2 042–2 076 ms, fork 1 579–1 587 ms. The text is identical to upstream on all three machines.
 
-On the older laptop the fork is about 1.25 times faster, and 1.3 times with all 8 hardware threads (upstream 2 042–2 076 ms, fork 1 579–1 587 ms). The text is identical. That row was measured 2026-12-13 on Pop!_OS 24.04 with GCC and `-march=native`.
+The upstream and fork columns were measured in the same session per machine; the transcribe.cpp columns come from an earlier session the same day. The i5-8250U runs Pop!_OS 24.04 with GCC.
 
 **Phones** (times real time, higher is better; measured inside the app)
 
@@ -87,10 +87,10 @@ The iPhone baseline is the official v1.9.6 xcframework; the fork is built with `
 | | upstream | this fork |
 |---|---|---|
 | Windows (MSVC), 8 threads on 6 cores, 2 clips | about 260 s | 15 s |
-| Linux, 6 threads on 4 cores, 2 clips | 26.4 s | 4.5 s |
+| Linux, 6 threads on 4 cores, 2 clips | 24.9 s | 4.0–4.2 s |
 | CPU time burnt in the second after a call, 4 threads | 730 ms | 1 ms |
 
-The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
+The Windows row and the CPU-time row compare against the fork before its thread changes, where the waiting code was still upstream's. The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
 
 Not measured: CUDA, AMD and Intel GPUs, x86 without AVX2, and energy on phones.
 
