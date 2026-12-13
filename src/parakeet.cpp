@@ -1852,7 +1852,7 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
                 ggml_format_name(Q_u, "enc_%d_attn_q_u", il);
 
                 struct ggml_tensor * K_prep = ggml_permute(ctx0, K_cur, 0, 2, 1, 3);
-                struct ggml_tensor * Q_prep = ggml_permute(ctx0, Q_u,   0, 2, 1, 3);
+                struct ggml_tensor * Q_prep = ggml_cont(ctx0, ggml_permute(ctx0, Q_u, 0, 2, 1, 3));
                 struct ggml_tensor * content_scores = ggml_mul_mat(ctx0, K_prep, Q_prep);
                 ggml_format_name(content_scores, "enc_%d_attn_content_scores", il);
 
