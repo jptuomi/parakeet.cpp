@@ -432,6 +432,16 @@ struct parakeet_state {
     parakeet_sched sched_encode;
     parakeet_sched sched_decode;
 
+    // attn_pos_w * pos_emb of every layer, kept between encodes. It depends
+    // on the number of frames only, and a shorter input uses the middle rows.
+    // CPU only, see parakeet_pos_cache_alloc().
+    struct ggml_context *             pos_cache_ctx     = nullptr;
+    ggml_backend_buffer_t             pos_cache_buffer  = nullptr;
+    std::vector<struct ggml_tensor *> pos_cache;
+    int  pos_cache_window  = 0;     // positions held, 0 = not filled
+    int  pos_cache_pending = 0;     // positions the graph about to run fills in
+    bool pos_cache_use     = false; // set around the graph build of a real encode
+
     // CPU threads kept between graph computes, see parakeet_threadpool_set()
     ggml_threadpool_t threadpool           = nullptr;
     int               threadpool_n_threads = 0;
@@ -1534,6 +1544,43 @@ static bool parakeet_model_load(struct parakeet_model_loader * loader, parakeet_
 }
 
 // conv subsampling + conformer encoder
+static void parakeet_pos_cache_free(parakeet_state & pstate) {
+    ggml_backend_buffer_free(pstate.pos_cache_buffer);
+    ggml_free(pstate.pos_cache_ctx);
+    pstate.pos_cache_buffer  = nullptr;
+    pstate.pos_cache_ctx     = nullptr;
+    pstate.pos_cache.clear();
+    pstate.pos_cache_window  = 0;
+    pstate.pos_cache_pending = 0;
+}
+
+// Room for [d_head, window, n_head] per layer on the CPU backend. The graph
+// that is being built copies its projections there (pos_cache_pending), and
+// parakeet_encode_internal() marks them valid once it has run.
+static bool parakeet_pos_cache_alloc(parakeet_state & pstate, int n_layer, int d_head, int window, int n_head) {
+    parakeet_pos_cache_free(pstate);
+
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ (size_t) n_layer * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    pstate.pos_cache_ctx = ggml_init(params);
+    if (!pstate.pos_cache_ctx) {
+        return false;
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        pstate.pos_cache.push_back(ggml_new_tensor_3d(pstate.pos_cache_ctx, GGML_TYPE_F32, d_head, window, n_head));
+    }
+    pstate.pos_cache_buffer = ggml_backend_alloc_ctx_tensors(pstate.pos_cache_ctx, pstate.backends.back());
+    if (!pstate.pos_cache_buffer) {
+        parakeet_pos_cache_free(pstate);
+        return false;
+    }
+    pstate.pos_cache_pending = window;
+    return true;
+}
+
 static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx, parakeet_state & pstate) {
     const auto & model    = pctx.model;
     const auto & hparams  = model.hparams;
@@ -1664,6 +1711,11 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
         ggml_set_input(local_mask);
     }
 
+    const int n_head_pos = hparams.n_audio_head;
+    const bool pos_cached = !local_attn && pstate.pos_cache_use && pstate.pos_cache_window >= window_size;
+    const bool pos_fill   = !local_attn && pstate.pos_cache_use && !pos_cached &&
+                            parakeet_pos_cache_alloc(pstate, n_layer, n_state / n_head_pos, window_size, n_head_pos);
+
     struct ggml_tensor * pos_freqs = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, d_half);
     ggml_set_name(pos_freqs, "pos_freqs");
     ggml_set_input(pos_freqs);
@@ -1727,9 +1779,23 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
             K_cur = ggml_reshape_3d(ctx0, K_cur, d_head, n_head, n_time);
             V_cur = ggml_reshape_3d(ctx0, V_cur, d_head, n_head, n_time);
 
-            struct ggml_tensor * pos = ggml_mul_mat(ctx0, layer.attn_pos_w, pos_emb);
-            pos = ggml_reshape_3d(ctx0, pos, d_head, n_head, window_size);
-            pos = ggml_cont(ctx0, ggml_permute(ctx0, pos, 0, 2, 1, 3));
+            struct ggml_tensor * pos;
+            if (pos_cached) {
+                // the rows for this length are the middle ones of the cached window
+                struct ggml_tensor * cached = pstate.pos_cache[il];
+                pos = ggml_view_3d(ctx0, cached, d_head, window_size, n_head,
+                        cached->nb[1], cached->nb[2],
+                        (size_t) ((pstate.pos_cache_window - window_size) / 2) * cached->nb[1]);
+            } else {
+                pos = ggml_mul_mat(ctx0, layer.attn_pos_w, pos_emb);
+                pos = ggml_reshape_3d(ctx0, pos, d_head, n_head, window_size);
+                pos = ggml_cont(ctx0, ggml_permute(ctx0, pos, 0, 2, 1, 3));
+                if (pos_fill) {
+                    // use the copy from here on, so the computed one is freed
+                    // at once instead of living until its layer runs
+                    pos = ggml_cpy(ctx0, pos, pstate.pos_cache[il]);
+                }
+            }
 
             if (local_attn) {
                 const int  chunk         = att_left + att_right;
@@ -2020,7 +2086,12 @@ static bool parakeet_encode_internal(
 
     auto & sched = pstate.sched_encode.sched;
 
+    // the cached positional projections live on the CPU backend, so they are
+    // only used when that is the only backend
+    pstate.pos_cache_use     = pstate.backends.size() == 1;
+    pstate.pos_cache_pending = 0;
     ggml_cgraph * gf = parakeet_build_graph_encode(pctx, pstate);
+    pstate.pos_cache_use     = false;
 
     if (!ggml_backend_sched_alloc_graph(sched, gf)) {
         // should never happen as we pre-allocate the memory
@@ -2096,9 +2167,8 @@ static bool parakeet_encode_internal(
         ggml_backend_tensor_set(local_mask, mask_data.data(), 0, mask_data.size() * sizeof(float));
     }
 
-    // set positional frequency
-    {
-        struct ggml_tensor * pos_freqs_t = ggml_graph_get_tensor(gf, "pos_freqs");
+    // set positional frequency (not in the graph when the projections are cached)
+    if (struct ggml_tensor * pos_freqs_t = ggml_graph_get_tensor(gf, "pos_freqs")) {
         const int d_half      = pos_freqs_t->ne[0];
         const int n_state     = pctx.model.hparams.n_audio_state;
         const float log_10000 = logf(10000.0f);
@@ -2110,8 +2180,7 @@ static bool parakeet_encode_internal(
     }
 
     // set relative position offsets
-    {
-        struct ggml_tensor * rel_pos_t = ggml_graph_get_tensor(gf, "rel_positions");
+    if (struct ggml_tensor * rel_pos_t = ggml_graph_get_tensor(gf, "rel_positions")) {
         const int window_size = rel_pos_t->ne[1];
         std::vector<float> pos(window_size);
         if (window_size == PARAKEET_LOCAL_ATTN_WINDOW * 2 + 1) {
@@ -2129,7 +2198,12 @@ static bool parakeet_encode_internal(
 
     parakeet_threadpool_set(pstate, n_threads);
     if (!ggml_graph_compute_helper(sched, gf, n_threads)) {
+        pstate.pos_cache_pending = 0;
         return false;
+    }
+    if (pstate.pos_cache_pending > 0) {
+        pstate.pos_cache_window  = pstate.pos_cache_pending;
+        pstate.pos_cache_pending = 0;
     }
 
     pstate.t_encode_us += ggml_time_us() - t_start_us;
@@ -3304,6 +3378,8 @@ void parakeet_free_state(struct parakeet_state * state) {
         if (state->threadpool) {
             state->threadpool_free(state->threadpool);
         }
+
+        parakeet_pos_cache_free(*state);
 
         for (auto & backend : state->backends) {
             ggml_backend_free(backend);
