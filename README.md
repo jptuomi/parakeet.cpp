@@ -43,7 +43,9 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_LLAMAFILE=ON -DGGML_NATIVE=OFF 
       -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
 ```
 
-The `libggml-cpu-*` libraries must then ship next to the program. On the i5-11400F (22 s clip, 4 threads) that build takes 716–719 ms, the same as `-march=native` (714–721 ms), against 1 056–1 061 ms for a build fixed to AVX2. Run under Intel SDE it picks the matching library for Nehalem, Sandy Bridge, Haswell, Skylake and Alder Lake, and gives the same text on each.
+The `libggml-cpu-*` libraries must then ship next to the program. On the i5-11400F (22 s clip, 4 threads) that build takes 716–719 ms, the same as `-march=native` (714–721 ms), against 1 056–1 061 ms for a build fixed to AVX2. On an i5-8250U, which has nothing beyond AVX2, it costs nothing: 1 773–1 774 ms against 1 770–1 777 ms.
+
+Run under Intel SDE it picks the matching library for Nehalem, Sandy Bridge, Haswell, Skylake-X, Ice Lake, Alder Lake and Sapphire Rapids, and gives the same text on each. On real machines (AWS, 2026-12-13) it picked `zen4` on an AMD EPYC 9R14 (Zen 4) under Linux and `icelake` under Windows, where MSVC builds no `zen4`; `haswell` on an EPYC 7R32 (Zen 2); `sapphirerapids` on a Xeon 8488C; and `skylakex` on a Xeon 8259CL whose hypervisor shows the guest only base AVX-512.
 
 ## What the fork changes
 
@@ -53,9 +55,10 @@ Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **Positional projections cached between encodes**, on the GPU when there is one.
 - **Relative position shift as a view** instead of a copy.
 - **A thread pool that lives across graph computes**, and that is put to sleep when a call returns, so idle threads do not keep spinning.
-- **Faster pre-encode on CPU**, contiguous Q for the attention content scores, and mel filters that skip their zero bins.
+- **Faster pre-encode on CPU**, contiguous Q for the attention content scores, mel filters that skip their zero bins, and scale and mask inside the softmax when the encoder runs on the CPU.
 - **ggml:** tinyBLAS takes f32 matrix products of any size. Waiting threads yield after a bounded spin, and pause on MSVC, where the spin-wait was an empty loop. This one follows a patch in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
 - **ggml Vulkan:** runs on Mali (Android) without crashing. It is slower than the CPU there, so it is not worth using.
+- **ggml, MSVC:** with `GGML_CPU_ALL_VARIANTS`, a CPU with AVX-512 but without VBMI (Skylake-X, Cascade Lake) no longer loads a backend built with VBMI.
 
 On CPU the text is identical to upstream: 1 406 FLEURS test files (Swedish and English) on x86, 300 on Apple silicon, byte for byte. With the encoder on a GPU the text changes in about 1.5 % of files, because the decoder then runs on CPU arithmetic; word error rate is unchanged within noise (Swedish 6.82 → 6.86 %, English 4.90 → 4.89 % on Vulkan).
 
