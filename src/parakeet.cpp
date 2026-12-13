@@ -730,6 +730,24 @@ static bool parakeet_validate_hparams(const std::map<parakeet_hparam, int32_t> &
     return true;
 }
 
+static bool parakeet_backend_is_gpu(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    return dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                   ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU);
+}
+
+// The decoder runs one tiny graph per step, which a GPU spends more on
+// dispatching than on computing. Its state lives on the first backend that
+// is not a GPU; the CPU backend is always last.
+static ggml_backend_t parakeet_backend_decode(const std::vector<ggml_backend_t> & backends) {
+    for (ggml_backend_t backend : backends) {
+        if (!parakeet_backend_is_gpu(backend)) {
+            return backend;
+        }
+    }
+    return backends.back();
+}
+
 static bool parakeet_lstm_state_init(
                struct parakeet_state & pstate,
                       ggml_backend_t   backend,
@@ -1252,9 +1270,21 @@ static bool parakeet_model_load(struct parakeet_model_loader * loader, parakeet_
     // Create a list of available bufts, in priority order
     buft_list_t buft_list = make_buft_list(wctx.params);
 
+    // The prediction and joint networks run one tiny graph per step. A GPU
+    // spends more on dispatching those than on computing them, so their
+    // weights stay with the CPU.
+    buft_list_t buft_list_cpu;
+    for (const auto & p : buft_list) {
+        if (ggml_backend_dev_type(p.first) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft_list_cpu.push_back(p);
+        }
+    }
+
     auto create_tensor = [&](parakeet_tensor type, ggml_tensor * meta, int layer = -1) -> ggml_tensor * {
         ggml_op op = PARAKEET_TENSOR_INFO.at(type);
-        ggml_backend_buffer_type_t buft = select_weight_buft(hparams, meta, op, buft_list);
+        const bool is_decoder = strncmp(PARAKEET_TENSOR_NAMES.at(type), "decoder.", 8) == 0 ||
+                                strncmp(PARAKEET_TENSOR_NAMES.at(type), "joint.", 6) == 0;
+        ggml_backend_buffer_type_t buft = select_weight_buft(hparams, meta, op, is_decoder ? buft_list_cpu : buft_list);
         if (!buft) {
             throw std::runtime_error(format("failed to find a compatible buffer type for parakeet tensor %s",
                         PARAKEET_TENSOR_NAMES.at(type)));
@@ -1554,7 +1584,24 @@ static void parakeet_pos_cache_free(parakeet_state & pstate) {
     pstate.pos_cache_pending = 0;
 }
 
-// Room for [d_head, window, n_head] per layer on the CPU backend. The graph
+// The cache costs about 100 kB per position and layer set, so it is only kept
+// for windows up to this size (about 40 s of audio, 100 MB).
+#define PARAKEET_POS_CACHE_MAX_WINDOW 1024
+
+// The backend that runs the encoder, when the cache can live there: the GPU,
+// or the CPU when it is the only backend.
+static ggml_backend_t parakeet_pos_cache_backend(const parakeet_state & pstate) {
+    if (pstate.backends.empty()) {
+        return nullptr;
+    }
+    ggml_backend_t backend = pstate.backends[0];
+    if (pstate.backends.size() == 1) {
+        return backend;
+    }
+    return parakeet_backend_is_gpu(backend) ? backend : nullptr;
+}
+
+// Room for [d_head, window, n_head] per layer on that backend. The graph
 // that is being built copies its projections there (pos_cache_pending), and
 // parakeet_encode_internal() marks them valid once it has run.
 static bool parakeet_pos_cache_alloc(parakeet_state & pstate, int n_layer, int d_head, int window, int n_head) {
@@ -1572,7 +1619,7 @@ static bool parakeet_pos_cache_alloc(parakeet_state & pstate, int n_layer, int d
     for (int il = 0; il < n_layer; ++il) {
         pstate.pos_cache.push_back(ggml_new_tensor_3d(pstate.pos_cache_ctx, GGML_TYPE_F32, d_head, window, n_head));
     }
-    pstate.pos_cache_buffer = ggml_backend_alloc_ctx_tensors(pstate.pos_cache_ctx, pstate.backends.back());
+    pstate.pos_cache_buffer = ggml_backend_alloc_ctx_tensors(pstate.pos_cache_ctx, parakeet_pos_cache_backend(pstate));
     if (!pstate.pos_cache_buffer) {
         parakeet_pos_cache_free(pstate);
         return false;
@@ -1714,6 +1761,7 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
     const int n_head_pos = hparams.n_audio_head;
     const bool pos_cached = !local_attn && pstate.pos_cache_use && pstate.pos_cache_window >= window_size;
     const bool pos_fill   = !local_attn && pstate.pos_cache_use && !pos_cached &&
+                            window_size <= PARAKEET_POS_CACHE_MAX_WINDOW &&
                             parakeet_pos_cache_alloc(pstate, n_layer, n_state / n_head_pos, window_size, n_head_pos);
 
     struct ggml_tensor * pos_freqs = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, d_half);
@@ -2088,7 +2136,7 @@ static bool parakeet_encode_internal(
 
     // the cached positional projections live on the CPU backend, so they are
     // only used when that is the only backend
-    pstate.pos_cache_use     = pstate.backends.size() == 1;
+    pstate.pos_cache_use     = parakeet_pos_cache_backend(pstate) != nullptr;
     pstate.pos_cache_pending = 0;
     ggml_cgraph * gf = parakeet_build_graph_encode(pctx, pstate);
     pstate.pos_cache_use     = false;
@@ -2232,7 +2280,7 @@ static bool parakeet_ensure_encode_sched(
         pstate.enc_out_buffer = nullptr;
         pstate.enc_out = nullptr;
 
-        if (!parakeet_enc_state_init(pstate, pstate.backends[0], pctx.model.hparams.n_audio_state, n_frames_max)) {
+        if (!parakeet_enc_state_init(pstate, parakeet_backend_decode(pstate.backends), pctx.model.hparams.n_audio_state, n_frames_max)) {
             pstate.sched_encode_n_audio_ctx = 0;
             pstate.n_audio_ctx = prev_n_audio_ctx;
             return false;
@@ -3116,7 +3164,7 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
         const int subsampl_factor  = ctx->model.hparams.subsampling_factor;
         const int n_frames_max     = (batch_size + subsampl_factor - 1) / subsampl_factor;
 
-        if (!parakeet_enc_state_init(*state, state->backends[0], n_audio_state, n_frames_max)) {
+        if (!parakeet_enc_state_init(*state, parakeet_backend_decode(state->backends), n_audio_state, n_frames_max)) {
             PARAKEET_LOG_ERROR("%s: parakeet_enc_state_init() failed\n", __func__);
             parakeet_free_state(state);
             return nullptr;
@@ -3141,7 +3189,7 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     }
     state->sched_encode_n_audio_ctx = state->n_audio_ctx > 0 ? state->n_audio_ctx : ctx->model.hparams.n_audio_ctx;
 
-    if (!parakeet_lstm_state_init(*state, state->backends[0], ctx->model.hparams.n_pred_layers, ctx->model.hparams.n_pred_dim)) {
+    if (!parakeet_lstm_state_init(*state, parakeet_backend_decode(state->backends), ctx->model.hparams.n_pred_layers, ctx->model.hparams.n_pred_dim)) {
         PARAKEET_LOG_ERROR("%s: parakeet_lstm_states_init () failed\n", __func__);
         parakeet_free_state(state);
         return nullptr;
@@ -3154,7 +3202,7 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
                 mem_lstm_ctx / 1024.0 / 1024.0, mem_lstm_buf / 1024.0 / 1024.0);
     }
 
-    if (!parakeet_pred_state_init(*state, state->backends[0], ctx->model.hparams.n_pred_dim)) {
+    if (!parakeet_pred_state_init(*state, parakeet_backend_decode(state->backends), ctx->model.hparams.n_pred_dim)) {
         PARAKEET_LOG_ERROR("%s: parakeet_pred_state_init() failed\n", __func__);
         parakeet_free_state(state);
         return nullptr;
@@ -3170,7 +3218,15 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     PARAKEET_LOG_INFO("%s: compute buffer (encode) = %7.2f MB\n", __func__, parakeet_sched_size(state->sched_encode) / 1e6);
 
     {
-        bool ok = parakeet_sched_graph_init(state->sched_decode, state->backends,
+        // every backend but the GPU, see parakeet_backend_decode()
+        std::vector<ggml_backend_t> backends_decode;
+        for (ggml_backend_t backend : state->backends) {
+            if (!parakeet_backend_is_gpu(backend)) {
+                backends_decode.push_back(backend);
+            }
+        }
+
+        bool ok = parakeet_sched_graph_init(state->sched_decode, backends_decode,
                 [&]() {
                     const auto & hparams = ctx->model.hparams;
                     const int n_tokens = hparams.n_audio_ctx; // Use audio ctx for Parakeet
