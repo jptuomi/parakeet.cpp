@@ -181,6 +181,8 @@ static bool ggml_graph_compute_helper(
     return ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS;
 }
 
+static void parakeet_threadpool_set(parakeet_state & pstate, int n_threads);
+
 static bool ggml_graph_compute_helper(
       ggml_backend_sched_t   sched,
         struct ggml_cgraph * graph,
@@ -429,6 +431,11 @@ struct parakeet_state {
 
     parakeet_sched sched_encode;
     parakeet_sched sched_decode;
+
+    // CPU threads kept between graph computes, see parakeet_threadpool_set()
+    ggml_threadpool_t threadpool           = nullptr;
+    int               threadpool_n_threads = 0;
+    void (*threadpool_free)(ggml_threadpool_t) = nullptr;
 
     // outputs from encoder stages
     struct ggml_tensor * enc_out     = nullptr;
@@ -2123,6 +2130,7 @@ static bool parakeet_encode_internal(
         ggml_backend_tensor_set(rel_pos_t, pos.data(), 0, pos.size() * sizeof(float));
     }
 
+    parakeet_threadpool_set(pstate, n_threads);
     if (!ggml_graph_compute_helper(sched, gf, n_threads)) {
         return false;
     }
@@ -2376,6 +2384,7 @@ static bool parakeet_predict(
         }
 
         const int64_t t_compute_start_us = ggml_time_us();
+        parakeet_threadpool_set(pstate, n_threads);
         if (!ggml_graph_compute_helper(sched, gf, n_threads)) {
             return false;
         }
@@ -2417,6 +2426,7 @@ static bool parakeet_joint(
 
         logits = ggml_graph_node(gf, -1);
 
+        parakeet_threadpool_set(pstate, n_threads);
         if (!ggml_graph_compute_helper(sched, gf, n_threads)) {
             return false;
         }
@@ -2975,6 +2985,45 @@ static std::vector<parakeet_vocab::id> tokenize(const parakeet_vocab & vocab, co
 // interface implementation
 //
 
+// Without a threadpool ggml starts and joins n_threads - 1 threads for every
+// graph it computes, and the decoder computes one small graph per step. Keep
+// the threads in the state instead; they are replaced when n_threads changes.
+static void parakeet_threadpool_set(parakeet_state & pstate, int n_threads) {
+    if (pstate.threadpool && pstate.threadpool_n_threads == n_threads) {
+        return;
+    }
+
+    for (auto & backend : pstate.backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+
+        auto * fn_new  = (ggml_threadpool_t (*)(struct ggml_threadpool_params *)) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+        auto * fn_free = (void (*)(ggml_threadpool_t))                            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+        auto * fn_set  = (void (*)(ggml_backend_t, ggml_threadpool_t))            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (!fn_new || !fn_free || !fn_set) {
+            continue;
+        }
+
+        struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+        ggml_threadpool_t threadpool = fn_new(&tpp);
+        if (!threadpool) {
+            continue;
+        }
+
+        fn_set(backend, threadpool);
+        if (pstate.threadpool) {
+            pstate.threadpool_free(pstate.threadpool);
+        }
+        pstate.threadpool           = threadpool;
+        pstate.threadpool_n_threads = n_threads;
+        pstate.threadpool_free      = fn_free;
+        break;
+    }
+}
+
 struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     parakeet_state * state = new parakeet_state;
 
@@ -3254,6 +3303,10 @@ void parakeet_free_state(struct parakeet_state * state) {
 
         parakeet_sched_free(state->sched_encode);
         parakeet_sched_free(state->sched_decode);
+
+        if (state->threadpool) {
+            state->threadpool_free(state->threadpool);
+        }
 
         for (auto & backend : state->backends) {
             ggml_backend_free(backend);
