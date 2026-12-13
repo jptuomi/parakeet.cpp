@@ -1,6 +1,6 @@
-# whisper.cpp/examples/parakeet-cli
+# parakeet.cpp/examples/parakeet-cli
 
-This is an example of using the [Parakeet] model in whisper.cpp.
+This is an example of using the [Parakeet] model.
 
 ### Download converted model
 ```console

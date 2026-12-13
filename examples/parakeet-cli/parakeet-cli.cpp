@@ -1,5 +1,5 @@
 #include "parakeet.h"
-#include "common-whisper.h"
+#include "common-audio.h"
 
 #include <cstdio>
 #include <string>

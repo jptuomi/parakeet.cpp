@@ -1,4 +1,4 @@
-#ifdef WHISPER_COMMON_FFMPEG
+#ifdef PARAKEET_COMMON_FFMPEG
 
 #include <string>
 #include <vector>
@@ -44,7 +44,7 @@ static size_t wav_header_write(uint8_t * buf, int num_channels, int sample_rate,
 
 bool ffmpeg_decode_audio(const std::string & ifname, std::vector<uint8_t> & wav_data, int out_sample_rate) {
     {
-        const char * verbose = getenv("WHISPER_COMMON_FFMPEG_VERBOSE");
+        const char * verbose = getenv("PARAKEET_COMMON_FFMPEG_VERBOSE");
         if (verbose && strcmp(verbose, "2") == 0) {
             av_log_set_level(AV_LOG_DEBUG);
         } else if (verbose && strcmp(verbose, "1") == 0) {
@@ -235,4 +235,4 @@ bool ffmpeg_decode_audio(const std::string & ifname, std::vector<uint8_t> & wav_
     return false; // success
 }
 
-#endif // WHISPER_COMMON_FFMPEG
+#endif // PARAKEET_COMMON_FFMPEG

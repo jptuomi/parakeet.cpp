@@ -1,10 +1,10 @@
 #define _USE_MATH_DEFINES // for M_PI
 
-#include "common-whisper.h"
+#include "common-audio.h"
 
 #include "common.h"
 
-#include "whisper.h"
+#include "parakeet.h"
 
 // third-party utilities
 // use your favorite implementations
@@ -34,9 +34,9 @@
 #include <cstring>
 #include <fstream>
 
-#ifdef WHISPER_COMMON_FFMPEG
-// as implemented in ffmpeg-trancode.cpp only embedded in common lib if whisper built with ffmpeg support
-extern bool ffmpeg_decode_audio(const std::string & ifname, std::vector<uint8_t> & wav_data, int out_sample_rate = WHISPER_SAMPLE_RATE);
+#ifdef PARAKEET_COMMON_FFMPEG
+// as implemented in ffmpeg-trancode.cpp only embedded in common lib if parakeet built with ffmpeg support
+extern bool ffmpeg_decode_audio(const std::string & ifname, std::vector<uint8_t> & wav_data, int out_sample_rate = PARAKEET_SAMPLE_RATE);
 #endif
 
 // extract f32 PCM frames from an initialized decoder, downmix to mono and keep the stereo split
@@ -93,7 +93,7 @@ bool read_audio_data(const std::string & fname, std::vector<float> & pcmf32, std
     };
     decoder_guard decoder{};
 
-    decoder_config = ma_decoder_config_init(ma_format_f32, stereo ? 2 : 1, WHISPER_SAMPLE_RATE);
+    decoder_config = ma_decoder_config_init(ma_format_f32, stereo ? 2 : 1, PARAKEET_SAMPLE_RATE);
 
     if (fname == "-") {
 #ifdef _WIN32
@@ -123,7 +123,7 @@ bool read_audio_data(const std::string & fname, std::vector<float> & pcmf32, std
 
         // first try miniaudio. if it fails (or skipped) - try ffmpeg
         {
-            const char * skip = getenv("WHISPER_COMMON_MINIAUDIO_SKIP");
+            const char * skip = getenv("PARAKEET_COMMON_MINIAUDIO_SKIP");
             if (!skip || strlen(skip) == 0 || strcmp(skip, "0") == 0) {
                 fprintf(stderr, "%s: trying to decode with miniaudio\n", __func__);
 
@@ -136,7 +136,7 @@ bool read_audio_data(const std::string & fname, std::vector<float> & pcmf32, std
             }
         }
 
-#if defined(WHISPER_COMMON_FFMPEG)
+#if defined(PARAKEET_COMMON_FFMPEG)
         if (!decoder.initialized) {
             fprintf(stderr, "%s: trying to decode with ffmpeg\n", __func__);
 
@@ -164,7 +164,7 @@ bool read_audio_data(const std::string & fname, std::vector<float> & pcmf32, std
 
 // decode audio bytes already held in memory
 bool read_audio_data(const char * buffer, size_t buffer_size, std::vector<float> & pcmf32, std::vector<std::vector<float>> & pcmf32s, bool stereo) {
-    ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_f32, stereo ? 2 : 1, WHISPER_SAMPLE_RATE);
+    ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_f32, stereo ? 2 : 1, PARAKEET_SAMPLE_RATE);
     ma_decoder decoder;
 
     if (ma_decoder_init_memory(buffer, buffer_size, &decoder_config, &decoder) != MA_SUCCESS) {
@@ -194,8 +194,8 @@ std::string to_timestamp(int64_t t, bool comma) {
     return std::string(buf);
 }
 
-int timestamp_to_sample(int64_t t, int n_samples, int whisper_sample_rate) {
-    return std::max(0, std::min((int) n_samples - 1, (int) ((t*whisper_sample_rate)/100)));
+int timestamp_to_sample(int64_t t, int n_samples, int sample_rate) {
+    return std::max(0, std::min((int) n_samples - 1, (int) ((t*sample_rate)/100)));
 }
 
 int utf8_trailing_bytes_needed(const std::string & s) {

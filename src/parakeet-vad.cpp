@@ -1,24 +1,28 @@
-// Silero VAD for whisper.cpp's public API (whisper.h), and the little that goes
-// with it: logging, version and system info.
+// Silero VAD for the parakeet library: the parakeet_vad_* API of
+// parakeet-vad.h.
 //
-// The whisper models were removed from this fork (see the branch's commit
-// log). The code below is copied unchanged from whisper.cpp v1.9.6, except
+// The VAD comes from whisper.cpp v1.9.6 (this fork was made from it; the whisper
+// models are gone). The code below is copied from whisper.cpp's
+// src/whisper.cpp, with the whisper_ names renamed to parakeet_vad_, except
 // where a comment says otherwise:
 //
 //   - the helpers before the VAD section (byteswap macros, format(),
-//     ggml_graph_compute_helper() for a scheduler, whisper_sched*,
-//     read_safe(), whisper_backend_init*(), make_buft_list());
+//     ggml_graph_compute_helper() for a scheduler, the scheduler wrapper,
+//     read_safe(), the backend init functions, make_buft_list());
 //   - the "Voice Activity Detection (VAD)" section of whisper.cpp, from
-//     struct whisper_vad_hparams to whisper_vad_free_segments();
-//   - whisper_log_set(), whisper_version(), whisper_log_internal(),
-//     whisper_print_system_info().
+//     struct whisper_vad_hparams to whisper_vad_free_segments().
+//
+// Logging differs: the VAD has no log callback of its own, it logs through the
+// callback that parakeet_log_set() installed in ggml (ggml_log_get()), so one
+// call sets the logging of the whole library. whisper_log_set(),
+// whisper_version() and whisper_print_system_info() are not here, parakeet.h
+// has parakeet_log_set(), parakeet_version() and parakeet_print_system_info().
 //
 // When rebasing onto a new upstream release, diff exactly these parts of
 // src/whisper.cpp between the two releases and apply the changes here.
 
-#include "whisper.h"
-#include "whisper-arch.h"
-#include "whisper-logging.h"
+#include "parakeet-vad.h"
+#include "parakeet-vad-arch.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -43,7 +47,7 @@
 #include <codecvt>
 #endif
 
-#if defined(WHISPER_BIG_ENDIAN)
+#if defined(PARAKEET_BIG_ENDIAN)
 template<typename T>
 static T byteswap(T value) {
     T value_swapped;
@@ -109,9 +113,14 @@ static void byteswap_tensor(ggml_tensor * tensor) {
 // logging
 //
 
-static void whisper_log_callback_default(ggml_log_level level, const char * text, void * user_data);
+GGML_ATTRIBUTE_FORMAT(2, 3)
+static void parakeet_vad_log_internal(ggml_log_level level, const char * format, ...);
 
-#define WHISPER_MAX_NODES 4096
+#define PARAKEET_VAD_LOG_ERROR(...) parakeet_vad_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
+#define PARAKEET_VAD_LOG_WARN(...)  parakeet_vad_log_internal(GGML_LOG_LEVEL_WARN , __VA_ARGS__)
+#define PARAKEET_VAD_LOG_INFO(...)  parakeet_vad_log_internal(GGML_LOG_LEVEL_INFO , __VA_ARGS__)
+
+#define PARAKEET_VAD_MAX_NODES 4096
 
 static std::string format(const char * fmt, ...) {
     va_list ap;
@@ -157,14 +166,14 @@ static bool ggml_graph_compute_helper(
     return t;
 }
 
-// ggml_backend_sched wrapper for whisper usage
-struct whisper_sched {
+// ggml_backend_sched wrapper for VAD usage
+struct parakeet_vad_sched {
     ggml_backend_sched_t sched = nullptr;
 
     std::vector<uint8_t> meta;
 };
 
-static size_t whisper_sched_size(struct whisper_sched & allocr) {
+static size_t parakeet_vad_sched_size(struct parakeet_vad_sched & allocr) {
     size_t size = allocr.meta.size();
     for (int i = 0; i < ggml_backend_sched_get_n_backends(allocr.sched); ++i) {
         ggml_backend_t backend = ggml_backend_sched_get_backend(allocr.sched, i);
@@ -174,19 +183,19 @@ static size_t whisper_sched_size(struct whisper_sched & allocr) {
 }
 
 // measure the memory usage of a graph and prepare the allocr's internal data buffer
-static bool whisper_sched_graph_init(struct whisper_sched & allocr, std::vector<ggml_backend_t> backends, std::function<struct ggml_cgraph *()> && get_graph) {
+static bool parakeet_vad_sched_graph_init(struct parakeet_vad_sched & allocr, std::vector<ggml_backend_t> backends, std::function<struct ggml_cgraph *()> && get_graph) {
     auto & sched = allocr.sched;
     auto & meta  = allocr.meta;
 
-    sched = ggml_backend_sched_new(backends.data(), nullptr, backends.size(), WHISPER_MAX_NODES, false, true);
+    sched = ggml_backend_sched_new(backends.data(), nullptr, backends.size(), PARAKEET_VAD_MAX_NODES, false, true);
 
-    meta.resize(ggml_tensor_overhead()*WHISPER_MAX_NODES + ggml_graph_overhead());
+    meta.resize(ggml_tensor_overhead()*PARAKEET_VAD_MAX_NODES + ggml_graph_overhead());
 
     // since there are dependencies between the different graphs,
     // we need to allocate them instead of only reserving to get the correct compute buffer size
     if (!ggml_backend_sched_alloc_graph(sched, get_graph())) {
         // failed to allocate the compute buffer
-        WHISPER_LOG_ERROR("%s: failed to allocate the compute buffer\n", __func__);
+        PARAKEET_VAD_LOG_ERROR("%s: failed to allocate the compute buffer\n", __func__);
         return false;
     }
 
@@ -195,23 +204,13 @@ static bool whisper_sched_graph_init(struct whisper_sched & allocr, std::vector<
     return true;
 }
 
-struct whisper_global {
-    // We save the log callback globally
-    ggml_log_callback log_callback = whisper_log_callback_default;
-    void * log_callback_user_data = nullptr;
-};
-
-static whisper_global g_state;
-
 template<typename T>
-static void read_safe(whisper_model_loader * loader, T & dest) {
+static void read_safe(parakeet_model_loader * loader, T & dest) {
     loader->read(loader->context, &dest, sizeof(T));
     BYTESWAP_VALUE(dest);
 }
 
-static ggml_backend_t whisper_backend_init_gpu(const whisper_vad_context_params & params) {
-    ggml_log_set(g_state.log_callback, g_state.log_callback_user_data);
-
+static ggml_backend_t parakeet_vad_backend_init_gpu(const parakeet_vad_context_params & params) {
     ggml_backend_dev_t dev = nullptr;
 
     int cnt = 0;
@@ -220,9 +219,9 @@ static ggml_backend_t whisper_backend_init_gpu(const whisper_vad_context_params 
             ggml_backend_dev_t dev_cur = ggml_backend_dev_get(i);
             enum ggml_backend_dev_type dev_type = ggml_backend_dev_type(dev_cur);
             const char * dev_name = ggml_backend_dev_name(dev_cur);
-            WHISPER_LOG_INFO("%s: device %zu: %s (type: %d)\n", __func__, i, dev_name, dev_type);
+            PARAKEET_VAD_LOG_INFO("%s: device %zu: %s (type: %d)\n", __func__, i, dev_name, dev_type);
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                WHISPER_LOG_INFO("%s: found GPU device %zu: %s (type: %d, cnt: %d)\n", __func__, i, dev_name, dev_type, cnt);
+                PARAKEET_VAD_LOG_INFO("%s: found GPU device %zu: %s (type: %d, cnt: %d)\n", __func__, i, dev_name, dev_type, cnt);
                 if (cnt == params.gpu_device) {
                     dev = dev_cur;
                 }
@@ -235,23 +234,23 @@ static ggml_backend_t whisper_backend_init_gpu(const whisper_vad_context_params 
     }
 
     if (dev == nullptr) {
-        WHISPER_LOG_INFO("%s: no GPU found\n", __func__);
+        PARAKEET_VAD_LOG_INFO("%s: no GPU found\n", __func__);
         return nullptr;
     }
 
-    WHISPER_LOG_INFO("%s: using %s backend\n", __func__, ggml_backend_dev_name(dev));
+    PARAKEET_VAD_LOG_INFO("%s: using %s backend\n", __func__, ggml_backend_dev_name(dev));
     ggml_backend_t result = ggml_backend_dev_init(dev, nullptr);
     if (!result) {
-        WHISPER_LOG_ERROR("%s: failed to initialize %s backend\n", __func__, ggml_backend_dev_name(dev));
+        PARAKEET_VAD_LOG_ERROR("%s: failed to initialize %s backend\n", __func__, ggml_backend_dev_name(dev));
     }
 
     return result;
 }
 
-static std::vector<ggml_backend_t> whisper_backend_init(const whisper_vad_context_params & params) {
+static std::vector<ggml_backend_t> parakeet_vad_backend_init(const parakeet_vad_context_params & params) {
     std::vector<ggml_backend_t> result;
 
-    ggml_backend_t backend_gpu = whisper_backend_init_gpu(params);
+    ggml_backend_t backend_gpu = parakeet_vad_backend_init_gpu(params);
 
     if (backend_gpu) {
         result.push_back(backend_gpu);
@@ -261,10 +260,10 @@ static std::vector<ggml_backend_t> whisper_backend_init(const whisper_vad_contex
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
-            WHISPER_LOG_INFO("%s: using %s backend\n", __func__, ggml_backend_dev_name(dev));
+            PARAKEET_VAD_LOG_INFO("%s: using %s backend\n", __func__, ggml_backend_dev_name(dev));
             ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
             if (!backend) {
-                WHISPER_LOG_ERROR("%s: failed to initialize %s backend\n", __func__, ggml_backend_dev_name(dev));
+                PARAKEET_VAD_LOG_ERROR("%s: failed to initialize %s backend\n", __func__, ggml_backend_dev_name(dev));
                 continue;
             }
             result.push_back(backend);
@@ -281,7 +280,7 @@ static std::vector<ggml_backend_t> whisper_backend_init(const whisper_vad_contex
 }
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
 
-static buft_list_t make_buft_list(whisper_vad_context_params & params) {
+static buft_list_t make_buft_list(parakeet_vad_context_params & params) {
     // Prio order: GPU -> CPU Extra -> CPU
     buft_list_t buft_list;
 
@@ -328,7 +327,7 @@ static buft_list_t make_buft_list(whisper_vad_context_params & params) {
 // Voice Activity Detection (VAD)
 //////////////////////////////////
 
-struct whisper_vad_hparams {
+struct parakeet_vad_hparams {
     int32_t   n_encoder_layers;
     int32_t * encoder_in_channels;
     int32_t * encoder_out_channels;
@@ -339,10 +338,10 @@ struct whisper_vad_hparams {
     int32_t   final_conv_out;
 };
 
-struct whisper_vad_model {
+struct parakeet_vad_model {
     std::string type;
     std::string version;
-    whisper_vad_hparams hparams;
+    parakeet_vad_hparams hparams;
 
     struct ggml_tensor * stft_forward_basis; // [256, 1, 258]
 
@@ -383,16 +382,16 @@ struct whisper_vad_model {
     std::map<std::string, struct ggml_tensor *> tensors;
 };
 
-struct whisper_vad_segment {
+struct parakeet_vad_segment {
     int64_t start;
     int64_t end;
 };
 
-struct whisper_vad_segments {
-    std::vector<whisper_vad_segment> data;
+struct parakeet_vad_segments {
+    std::vector<parakeet_vad_segment> data;
 };
 
-struct whisper_vad_context {
+struct parakeet_vad_context {
     int64_t t_vad_us = 0;
 
     int     n_window;
@@ -401,19 +400,19 @@ struct whisper_vad_context {
 
     std::vector<ggml_backend_t> backends;
     ggml_backend_buffer_t       buffer = nullptr;
-    whisper_vad_context_params  params;
+    parakeet_vad_context_params  params;
     std::vector<uint8_t>        ctx_buf;
-    whisper_sched               sched;
+    parakeet_vad_sched               sched;
 
-    whisper_vad_model    model;
+    parakeet_vad_model    model;
     std::string          path_model;
     struct ggml_tensor * h_state;
     struct ggml_tensor * c_state;
     std::vector<float>   probs;
 };
 
-struct whisper_vad_context_params whisper_vad_default_context_params(void) {
-    whisper_vad_context_params result = {
+struct parakeet_vad_context_params parakeet_vad_default_context_params(void) {
+    parakeet_vad_context_params result = {
         /*.n_thread                = */ 4,
         /*.use_gpu                 = */ false,
         /*.gpu_device              = */ 0,
@@ -421,8 +420,8 @@ struct whisper_vad_context_params whisper_vad_default_context_params(void) {
     return result;
 }
 
-struct whisper_vad_params whisper_vad_default_params(void) {
-    whisper_vad_params result = {
+struct parakeet_vad_params parakeet_vad_default_params(void) {
+    parakeet_vad_params result = {
         /* threshold               = */ 0.5f,
         /* min_speech_duration_ms  = */ 250,
         /* min_silence_duration_ms = */ 100,
@@ -433,16 +432,16 @@ struct whisper_vad_params whisper_vad_default_params(void) {
     return result;
 }
 
-// Time conversion utility functions for whisper VAD
+// Time conversion utility functions for VAD
 static int cs_to_samples(int64_t cs) {
-    return (int)((cs / 100.0) * WHISPER_SAMPLE_RATE + 0.5);
+    return (int)((cs / 100.0) * PARAKEET_SAMPLE_RATE + 0.5);
 }
 
 static int64_t samples_to_cs(int samples) {
-    return (int64_t)((samples / (double)WHISPER_SAMPLE_RATE) * 100.0 + 0.5);
+    return (int64_t)((samples / (double)PARAKEET_SAMPLE_RATE) * 100.0 + 0.5);
 }
 
-static bool weight_buft_supported(const whisper_vad_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
+static bool weight_buft_supported(const parakeet_vad_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     bool op_supported = true;
 
     if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
@@ -489,7 +488,7 @@ static bool weight_buft_supported(const whisper_vad_hparams & hparams, ggml_tens
     return op_supported;
 }
 
-static ggml_backend_buffer_type_t select_weight_buft(const whisper_vad_hparams & hparams, ggml_tensor * w, ggml_op op, buft_list_t buft_list) {
+static ggml_backend_buffer_type_t select_weight_buft(const parakeet_vad_hparams & hparams, ggml_tensor * w, ggml_op op, buft_list_t buft_list) {
     GGML_ASSERT(!buft_list.empty());
     for (const auto & p : buft_list) {
         ggml_backend_dev_t dev = p.first;
@@ -502,8 +501,8 @@ static ggml_backend_buffer_type_t select_weight_buft(const whisper_vad_hparams &
     return nullptr;
 }
 
-static ggml_tensor * whisper_vad_build_stft_layer(ggml_context * ctx0,
-        const whisper_vad_model & model, ggml_tensor * cur) {
+static ggml_tensor * parakeet_vad_build_stft_layer(ggml_context * ctx0,
+        const parakeet_vad_model & model, ggml_tensor * cur) {
     // Apply reflective padding to the input tensor
     ggml_tensor * padded = ggml_pad_reflect_1d(ctx0, cur, 64, 64);
 
@@ -525,8 +524,8 @@ static ggml_tensor * whisper_vad_build_stft_layer(ggml_context * ctx0,
     return magnitude;
 }
 
-static ggml_tensor * whisper_vad_build_encoder_layer(ggml_context * ctx0,
-        const whisper_vad_model & model, ggml_tensor * cur) {
+static ggml_tensor * parakeet_vad_build_encoder_layer(ggml_context * ctx0,
+        const parakeet_vad_model & model, ggml_tensor * cur) {
     // First Conv1D: expands to 128 channels.
     cur = ggml_conv_1d(ctx0, model.encoder_0_weight, cur, 1, 1, 1);
     cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.encoder_0_bias, 1, 128, 1));
@@ -550,9 +549,9 @@ static ggml_tensor * whisper_vad_build_encoder_layer(ggml_context * ctx0,
     return cur;
 }
 
-static ggml_tensor * whisper_vad_build_lstm_layer(ggml_context * ctx0,
-        const whisper_vad_context & vctx, ggml_tensor * cur, ggml_cgraph * gf) {
-    const whisper_vad_model & model = vctx.model;
+static ggml_tensor * parakeet_vad_build_lstm_layer(ggml_context * ctx0,
+        const parakeet_vad_context & vctx, ggml_tensor * cur, ggml_cgraph * gf) {
+    const parakeet_vad_model & model = vctx.model;
     const int hdim = model.hparams.lstm_hidden_size;
 
     struct ggml_tensor * x_t = ggml_transpose(ctx0, cur);
@@ -595,7 +594,7 @@ static ggml_tensor * whisper_vad_build_lstm_layer(ggml_context * ctx0,
     return out;
 }
 
-static struct ggml_cgraph * whisper_vad_build_graph(whisper_vad_context & vctx) {
+static struct ggml_cgraph * parakeet_vad_build_graph(parakeet_vad_context & vctx) {
     const auto & model = vctx.model;
 
     struct ggml_init_params params = {
@@ -614,15 +613,15 @@ static struct ggml_cgraph * whisper_vad_build_graph(whisper_vad_context & vctx) 
 
     struct ggml_tensor * cur = nullptr;
     {
-        cur = whisper_vad_build_stft_layer(ctx0, model, frame);
+        cur = parakeet_vad_build_stft_layer(ctx0, model, frame);
 
-        cur = whisper_vad_build_encoder_layer(ctx0, model, cur);
+        cur = parakeet_vad_build_encoder_layer(ctx0, model, cur);
 
         // Extract the first element of the first dimension
         // (equivalent to pytorch's [:, :, 0])
         cur = ggml_view_2d(ctx0, cur, 1, 128, cur->nb[1], 0);
 
-        cur = whisper_vad_build_lstm_layer(ctx0, vctx, cur, gf);
+        cur = parakeet_vad_build_lstm_layer(ctx0, vctx, cur, gf);
         cur = ggml_relu(ctx0, cur);
         cur = ggml_conv_1d(ctx0, model.final_conv_weight, cur, 1, 0, 1);
         cur = ggml_add(ctx0, cur, model.final_conv_bias);
@@ -638,20 +637,19 @@ static struct ggml_cgraph * whisper_vad_build_graph(whisper_vad_context & vctx) 
     return gf;
 }
 
-static bool whisper_vad_init_context(whisper_vad_context * vctx) {
+static bool parakeet_vad_init_context(parakeet_vad_context * vctx) {
 
-    // whisper_context_params is gone with the whisper models: the backend
-    // helpers take the VAD's own params, which have the same use_gpu and
+    // the backend helpers take the VAD's own params, which have the same use_gpu and
     // gpu_device.
-    auto backend_params = whisper_vad_default_context_params();
+    auto backend_params = parakeet_vad_default_context_params();
     // TODO: GPU VAD is forced disabled until the performance is improved
     //backend_params.use_gpu    = vctx->params.use_gpu;
     backend_params.use_gpu    = false;
     backend_params.gpu_device = vctx->params.gpu_device;
 
-    vctx->backends = whisper_backend_init(backend_params);
+    vctx->backends = parakeet_vad_backend_init(backend_params);
     if (vctx->backends.empty()) {
-        WHISPER_LOG_ERROR("%s: whisper_backend_init() failed\n", __func__);
+        PARAKEET_VAD_LOG_ERROR("%s: parakeet_vad_backend_init() failed\n", __func__);
         return false;
     }
 
@@ -667,7 +665,7 @@ static bool whisper_vad_init_context(whisper_vad_context * vctx) {
 
     ggml_context * ctx = ggml_init(params);
     if (!ctx) {
-        WHISPER_LOG_ERROR("%s: failed to init LSTM state ggml context\n", __func__);
+        PARAKEET_VAD_LOG_ERROR("%s: failed to init LSTM state ggml context\n", __func__);
         return false;
     }
 
@@ -682,31 +680,31 @@ static bool whisper_vad_init_context(whisper_vad_context * vctx) {
     vctx->buffer = ggml_backend_alloc_ctx_tensors(ctx, vctx->backends[0]);
     ggml_free(ctx);
     if (!vctx->buffer) {
-        WHISPER_LOG_ERROR("%s: failed to allocate memory for the VAD state\n", __func__);
+        PARAKEET_VAD_LOG_ERROR("%s: failed to allocate memory for the VAD state\n", __func__);
         return false;
     }
 
     {
-        bool ok = whisper_sched_graph_init(vctx->sched, vctx->backends,
+        bool ok = parakeet_vad_sched_graph_init(vctx->sched, vctx->backends,
                 [&]() {
-                    return whisper_vad_build_graph(*vctx);
+                    return parakeet_vad_build_graph(*vctx);
                 });
 
         if (!ok) {
-            WHISPER_LOG_ERROR("%s: failed to init VAD allocator\n", __func__);
+            PARAKEET_VAD_LOG_ERROR("%s: failed to init VAD allocator\n", __func__);
             return false;
         }
 
-        WHISPER_LOG_INFO("%s: compute buffer (VAD)   = %7.2f MB\n", __func__, whisper_sched_size(vctx->sched) / 1e6);
+        PARAKEET_VAD_LOG_INFO("%s: compute buffer (VAD)   = %7.2f MB\n", __func__, parakeet_vad_sched_size(vctx->sched) / 1e6);
     }
 
     return true;
 }
 
-struct whisper_vad_context * whisper_vad_init_from_file_with_params(
+struct parakeet_vad_context * parakeet_vad_init_from_file_with_params(
         const char * path_model,
-        struct whisper_vad_context_params params) {
-    WHISPER_LOG_INFO("%s: loading VAD model from '%s'\n", __func__, path_model);
+        struct parakeet_vad_context_params params) {
+    PARAKEET_VAD_LOG_INFO("%s: loading VAD model from '%s'\n", __func__, path_model);
 #ifdef _MSC_VER
     std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
     std::wstring path_model_wide = converter.from_bytes(path_model);
@@ -715,11 +713,11 @@ struct whisper_vad_context * whisper_vad_init_from_file_with_params(
     auto fin = std::ifstream(path_model, std::ios::binary);
 #endif
     if (!fin) {
-        WHISPER_LOG_ERROR("%s: failed to open VAD model '%s'\n", __func__, path_model);
+        PARAKEET_VAD_LOG_ERROR("%s: failed to open VAD model '%s'\n", __func__, path_model);
         return nullptr;
     }
 
-    whisper_model_loader loader = {};
+    parakeet_model_loader loader = {};
     loader.context = &fin;
 
     loader.read = [](void * ctx, void * output, size_t read_size) {
@@ -738,29 +736,29 @@ struct whisper_vad_context * whisper_vad_init_from_file_with_params(
         fin->close();
     };
 
-    auto ctx = whisper_vad_init_with_params(&loader, params);
+    auto ctx = parakeet_vad_init_with_params(&loader, params);
     if (!ctx) {
-        whisper_vad_free(ctx);
+        parakeet_vad_free(ctx);
         return nullptr;
     }
     ctx->path_model = path_model;
     return ctx;
 }
 
-struct whisper_vad_context * whisper_vad_init_with_params(
-            struct whisper_model_loader * loader,
-            struct whisper_vad_context_params params) {
+struct parakeet_vad_context * parakeet_vad_init_with_params(
+            struct parakeet_model_loader * loader,
+            struct parakeet_vad_context_params params) {
     // Read the VAD model
     {
         uint32_t magic;
         read_safe(loader, magic);
         if (magic != GGML_FILE_MAGIC) {
-            WHISPER_LOG_ERROR("%s: invalid model data (bad magic)\n", __func__);
+            PARAKEET_VAD_LOG_ERROR("%s: invalid model data (bad magic)\n", __func__);
             return nullptr;
         }
     }
 
-    whisper_vad_context * vctx = new whisper_vad_context;
+    parakeet_vad_context * vctx = new parakeet_vad_context;
     vctx->n_threads = params.n_threads;
     vctx->params.use_gpu = params.use_gpu;
     vctx->params.gpu_device = params.gpu_device;
@@ -776,7 +774,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
         loader->read(loader->context, buffer.data(), str_len);
         std::string model_type(buffer.data(), str_len);
         model.type = model_type;
-        WHISPER_LOG_INFO("%s: model type: %s\n", __func__, model.type.c_str());
+        PARAKEET_VAD_LOG_INFO("%s: model type: %s\n", __func__, model.type.c_str());
 
         int32_t major, minor, patch;
         read_safe(loader, major);
@@ -786,7 +784,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
                                   std::to_string(minor) + "." +
                                   std::to_string(patch);
         model.version = version_str;
-        WHISPER_LOG_INFO("%s: model version: %s\n", __func__, model.version.c_str());
+        PARAKEET_VAD_LOG_INFO("%s: model version: %s\n", __func__, model.version.c_str());
 
         read_safe(loader, vctx->n_window);
         read_safe(loader, vctx->n_context);
@@ -797,7 +795,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
         read_safe(loader, hparams.n_encoder_layers);
 
         if (hparams.n_encoder_layers != 4) {
-            WHISPER_LOG_ERROR("%s: invalid n_encoder_layers %d in VAD model file (expected 4)\n", __func__, hparams.n_encoder_layers);
+            PARAKEET_VAD_LOG_ERROR("%s: invalid n_encoder_layers %d in VAD model file (expected 4)\n", __func__, hparams.n_encoder_layers);
             return nullptr;
         }
 
@@ -816,17 +814,17 @@ struct whisper_vad_context * whisper_vad_init_with_params(
         read_safe(loader, hparams.final_conv_in);
         read_safe(loader, hparams.final_conv_out);
 
-        WHISPER_LOG_INFO("%s: n_encoder_layers = %d\n", __func__, hparams.n_encoder_layers);
+        PARAKEET_VAD_LOG_INFO("%s: n_encoder_layers = %d\n", __func__, hparams.n_encoder_layers);
         for (int32_t i = 0; i < hparams.n_encoder_layers; i++) {
-            WHISPER_LOG_INFO("%s: encoder_in_channels[%d] = %d\n", __func__, i, hparams.encoder_in_channels[i]);
+            PARAKEET_VAD_LOG_INFO("%s: encoder_in_channels[%d] = %d\n", __func__, i, hparams.encoder_in_channels[i]);
         }
         for (int32_t i = 0; i < hparams.n_encoder_layers; i++) {
-            WHISPER_LOG_INFO("%s: encoder_out_channels[%d] = %d\n", __func__, i, hparams.encoder_out_channels[i]);
+            PARAKEET_VAD_LOG_INFO("%s: encoder_out_channels[%d] = %d\n", __func__, i, hparams.encoder_out_channels[i]);
         }
-        WHISPER_LOG_INFO("%s: lstm_input_size = %d\n", __func__, hparams.lstm_input_size);
-        WHISPER_LOG_INFO("%s: lstm_hidden_size = %d\n", __func__, hparams.lstm_hidden_size);
-        WHISPER_LOG_INFO("%s: final_conv_in = %d\n", __func__, hparams.final_conv_in);
-        WHISPER_LOG_INFO("%s: final_conv_out = %d\n", __func__, hparams.final_conv_out);
+        PARAKEET_VAD_LOG_INFO("%s: lstm_input_size = %d\n", __func__, hparams.lstm_input_size);
+        PARAKEET_VAD_LOG_INFO("%s: lstm_hidden_size = %d\n", __func__, hparams.lstm_hidden_size);
+        PARAKEET_VAD_LOG_INFO("%s: final_conv_in = %d\n", __func__, hparams.final_conv_in);
+        PARAKEET_VAD_LOG_INFO("%s: final_conv_out = %d\n", __func__, hparams.final_conv_out);
     }
 
     // 1 STFT tensor, 4*2 encoder tensors, 4 LSTM tensors, 2 final output tensors
@@ -856,7 +854,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
         return it->second;
     };
 
-    whisper_vad_context_params wparams = whisper_vad_default_context_params();
+    parakeet_vad_context_params wparams = parakeet_vad_default_context_params();
     wparams.use_gpu = params.use_gpu;
     wparams.gpu_device = params.gpu_device;
     buft_list_t buft_list = make_buft_list(wparams);
@@ -978,7 +976,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
             model.buffers.emplace_back(buf);
 
             size_t size_main = ggml_backend_buffer_get_size(buf);
-            WHISPER_LOG_INFO("%s: %12s total size = %8.2f MB\n", __func__, ggml_backend_buffer_name(buf), size_main / 1e6);
+            PARAKEET_VAD_LOG_INFO("%s: %12s total size = %8.2f MB\n", __func__, ggml_backend_buffer_name(buf), size_main / 1e6);
         }
     }
 
@@ -1002,12 +1000,12 @@ struct whisper_vad_context * whisper_vad_init_with_params(
             }
 
             if (n_dims < 0 || n_dims > 4) {
-                  WHISPER_LOG_ERROR("%s: invalid n_dims %d in model file (expected 0 <= n_dims <= 4)\n", __func__, n_dims);
+                  PARAKEET_VAD_LOG_ERROR("%s: invalid n_dims %d in model file (expected 0 <= n_dims <= 4)\n", __func__, n_dims);
                   return nullptr;
             }
 
             if (ttype < 0 || ttype >= GGML_TYPE_COUNT) {
-                WHISPER_LOG_ERROR("%s: invalid ttype %d in model file (expected 0 <= ttype < %d)\n", __func__, ttype, GGML_TYPE_COUNT);
+                PARAKEET_VAD_LOG_ERROR("%s: invalid ttype %d in model file (expected 0 <= ttype < %d)\n", __func__, ttype, GGML_TYPE_COUNT);
                 return nullptr;
             }
 
@@ -1024,21 +1022,21 @@ struct whisper_vad_context * whisper_vad_init_with_params(
             name.assign(&tmp[0], tmp.size());
 
             if (model.tensors.find(name) == model.tensors.end()) {
-                WHISPER_LOG_ERROR("%s: unknown tensor '%s' in model file\n", __func__, name.data());
+                PARAKEET_VAD_LOG_ERROR("%s: unknown tensor '%s' in model file\n", __func__, name.data());
                 return nullptr;
             }
 
             auto tensor = model.tensors[name.data()];
 
             if (ggml_nelements(tensor) != nelements) {
-                WHISPER_LOG_ERROR("%s: tensor '%s' has wrong size in model file\n", __func__, name.data());
-                WHISPER_LOG_ERROR("%s: shape: [%d, %d, %d], expected: [%d, %d, %d]\n",
+                PARAKEET_VAD_LOG_ERROR("%s: tensor '%s' has wrong size in model file\n", __func__, name.data());
+                PARAKEET_VAD_LOG_ERROR("%s: shape: [%d, %d, %d], expected: [%d, %d, %d]\n",
                         __func__, ne[0], ne[1], ne[2], (int) tensor->ne[0], (int) tensor->ne[1], (int) tensor->ne[2]);
                 return nullptr;
             }
 
             if (tensor->ne[0] != ne[0] || tensor->ne[1] != ne[1] || tensor->ne[2] != ne[2]) {
-                WHISPER_LOG_ERROR("%s: tensor '%s' has wrong shape in model file: got [%d, %d, %d], expected [%d, %d, %d]\n",
+                PARAKEET_VAD_LOG_ERROR("%s: tensor '%s' has wrong shape in model file: got [%d, %d, %d], expected [%d, %d, %d]\n",
                         __func__, name.data(), (int) tensor->ne[0], (int) tensor->ne[1], (int) tensor->ne[2], ne[0], ne[1], ne[2]);
                 return nullptr;
             }
@@ -1046,7 +1044,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
             const size_t bpe = ggml_type_size(ggml_type(ttype));
 
             if ((nelements*bpe)/ggml_blck_size(tensor->type) != ggml_nbytes(tensor)) {
-                WHISPER_LOG_ERROR("%s: tensor '%s' has wrong size in model file: got %zu, expected %zu\n",
+                PARAKEET_VAD_LOG_ERROR("%s: tensor '%s' has wrong size in model file: got %zu, expected %zu\n",
                         __func__, name.data(), ggml_nbytes(tensor), nelements*bpe);
                 return nullptr;
             }
@@ -1068,31 +1066,31 @@ struct whisper_vad_context * whisper_vad_init_with_params(
             model.n_loaded++;
         }
 
-        WHISPER_LOG_INFO("%s: model size    = %7.2f MB\n", __func__, total_size/1e6);
+        PARAKEET_VAD_LOG_INFO("%s: model size    = %7.2f MB\n", __func__, total_size/1e6);
 
         if (model.n_loaded == 0) {
-            WHISPER_LOG_WARN("%s: WARN no tensors loaded from model file - assuming empty model for testing\n", __func__);
+            PARAKEET_VAD_LOG_WARN("%s: WARN no tensors loaded from model file - assuming empty model for testing\n", __func__);
         } else if (model.n_loaded != (int) model.tensors.size()) {
-            WHISPER_LOG_ERROR("%s: ERROR not all tensors loaded from model file - expected %zu, got %d\n", __func__, model.tensors.size(), model.n_loaded);
+            PARAKEET_VAD_LOG_ERROR("%s: ERROR not all tensors loaded from model file - expected %zu, got %d\n", __func__, model.tensors.size(), model.n_loaded);
             return nullptr;
         }
 
     }
 
-    if (!whisper_vad_init_context(vctx)) {
-        whisper_vad_free(vctx);
+    if (!parakeet_vad_init_context(vctx)) {
+        parakeet_vad_free(vctx);
         return nullptr;
     }
 
     return vctx;
 }
 
-void whisper_vad_reset_state(whisper_vad_context * vctx) {
+void parakeet_vad_reset_state(parakeet_vad_context * vctx) {
     ggml_backend_buffer_clear(vctx->buffer, 0);
 }
 
-bool whisper_vad_detect_speech_no_reset(
-        struct whisper_vad_context * vctx,
+bool parakeet_vad_detect_speech_no_reset(
+        struct parakeet_vad_context * vctx,
         const float * samples,
         int n_samples) {
     int n_chunks = n_samples / vctx->n_window;
@@ -1100,20 +1098,20 @@ bool whisper_vad_detect_speech_no_reset(
         n_chunks += 1;  // Add one more chunk for remaining samples.
     }
 
-    WHISPER_LOG_INFO("%s: detecting speech in %d samples\n", __func__, n_samples);
-    WHISPER_LOG_INFO("%s: n_chunks: %d\n", __func__, n_chunks);
+    PARAKEET_VAD_LOG_INFO("%s: detecting speech in %d samples\n", __func__, n_samples);
+    PARAKEET_VAD_LOG_INFO("%s: n_chunks: %d\n", __func__, n_chunks);
 
     vctx->probs.resize(n_chunks);
-    WHISPER_LOG_INFO("%s: props size: %u\n", __func__, n_chunks);
+    PARAKEET_VAD_LOG_INFO("%s: props size: %u\n", __func__, n_chunks);
 
     std::vector<float> window(vctx->n_window, 0.0f);
 
     auto & sched = vctx->sched.sched;
 
-    ggml_cgraph * gf = whisper_vad_build_graph(*vctx);
+    ggml_cgraph * gf = parakeet_vad_build_graph(*vctx);
 
     if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-        WHISPER_LOG_ERROR("%s: failed to allocate the compute buffer\n", __func__);
+        PARAKEET_VAD_LOG_ERROR("%s: failed to allocate the compute buffer\n", __func__);
         return false;
     }
 
@@ -1130,7 +1128,7 @@ bool whisper_vad_detect_speech_no_reset(
         const int chunk_len = idx_end - idx_start;
 
         if (chunk_len < vctx->n_window) {
-            WHISPER_LOG_INFO("%s: chunk_len: %d < n_window: %d\n", __func__, chunk_len, vctx->n_window);
+            PARAKEET_VAD_LOG_INFO("%s: chunk_len: %d < n_window: %d\n", __func__, chunk_len, vctx->n_window);
             std::vector<float> partial_chunk(vctx->n_window, 0.0f);
             std::copy(samples + idx_start, samples + idx_end, partial_chunk.begin());
 
@@ -1152,66 +1150,66 @@ bool whisper_vad_detect_speech_no_reset(
 
         // do not reset the scheduler - we will reuse the graph in the next chunk
         if (!ggml_graph_compute_helper(sched, gf, vctx->n_threads, false)) {
-            WHISPER_LOG_ERROR("%s: failed to compute VAD graph\n", __func__);
+            PARAKEET_VAD_LOG_ERROR("%s: failed to compute VAD graph\n", __func__);
             break;
         }
 
         // Get the probability for this chunk.
         ggml_backend_tensor_get(prob, &vctx->probs[i], 0, sizeof(float));
 
-        //WHISPER_LOG_DEBUG("chunk %d: p = %7.3f\n", i, probs[i]);
+        //PARAKEET_VAD_LOG_DEBUG("chunk %d: p = %7.3f\n", i, probs[i]);
     }
 
     vctx->t_vad_us += ggml_time_us() - t_start_vad_us;
-    WHISPER_LOG_INFO("%s: vad time = %.2f ms processing %d samples\n", __func__, 1e-3f * vctx->t_vad_us, n_samples);
+    PARAKEET_VAD_LOG_INFO("%s: vad time = %.2f ms processing %d samples\n", __func__, 1e-3f * vctx->t_vad_us, n_samples);
 
     ggml_backend_sched_reset(sched);
 
     return true;
 }
 
-bool whisper_vad_detect_speech(
-        struct whisper_vad_context * vctx,
+bool parakeet_vad_detect_speech(
+        struct parakeet_vad_context * vctx,
         const float * samples,
         int n_samples) {
-    whisper_vad_reset_state(vctx);
-    return whisper_vad_detect_speech_no_reset(vctx, samples, n_samples);
+    parakeet_vad_reset_state(vctx);
+    return parakeet_vad_detect_speech_no_reset(vctx, samples, n_samples);
 }
 
-int whisper_vad_segments_n_segments(struct whisper_vad_segments * segments) {
+int parakeet_vad_segments_n_segments(struct parakeet_vad_segments * segments) {
     return segments->data.size();
 }
 
-float whisper_vad_segments_get_segment_t0(struct whisper_vad_segments * segments, int i_segment) {
+float parakeet_vad_segments_get_segment_t0(struct parakeet_vad_segments * segments, int i_segment) {
     return segments->data[i_segment].start;
 }
 
-float whisper_vad_segments_get_segment_t1(struct whisper_vad_segments * segments, int i_segment) {
+float parakeet_vad_segments_get_segment_t1(struct parakeet_vad_segments * segments, int i_segment) {
     return segments->data[i_segment].end;
 }
 
-int whisper_vad_n_probs(struct whisper_vad_context * vctx) {
+int parakeet_vad_n_probs(struct parakeet_vad_context * vctx) {
     return vctx->probs.size();
 }
 
-float * whisper_vad_probs(struct whisper_vad_context * vctx) {
+float * parakeet_vad_probs(struct parakeet_vad_context * vctx) {
     return vctx->probs.data();
 }
 
-struct whisper_vad_segments * whisper_vad_segments_from_probs(
-        struct whisper_vad_context *  vctx,
-                whisper_vad_params    params) {
-    WHISPER_LOG_INFO("%s: detecting speech timestamps using %d probabilities\n", __func__, whisper_vad_n_probs(vctx));
+struct parakeet_vad_segments * parakeet_vad_segments_from_probs(
+        struct parakeet_vad_context *  vctx,
+                parakeet_vad_params    params) {
+    PARAKEET_VAD_LOG_INFO("%s: detecting speech timestamps using %d probabilities\n", __func__, parakeet_vad_n_probs(vctx));
 
-    int     n_probs                 = whisper_vad_n_probs(vctx);
-    float * probs                   = whisper_vad_probs(vctx);
+    int     n_probs                 = parakeet_vad_n_probs(vctx);
+    float * probs                   = parakeet_vad_probs(vctx);
     float   threshold               = params.threshold;
     int     min_speech_duration_ms  = params.min_speech_duration_ms;
     int     min_silence_duration_ms = params.min_silence_duration_ms;
     float   max_speech_duration_s   = params.max_speech_duration_s;
     int     speech_pad_ms           = params.speech_pad_ms;
     int     n_window                = vctx->n_window;
-    int     sample_rate             = WHISPER_SAMPLE_RATE;
+    int     sample_rate             = PARAKEET_SAMPLE_RATE;
     int     min_silence_samples     = sample_rate * min_silence_duration_ms / 1000;
     int     audio_length_samples    = n_probs * n_window;
 
@@ -1352,14 +1350,14 @@ struct whisper_vad_segments * whisper_vad_segments_from_probs(
                 merged_count++;
             }
         }
-        WHISPER_LOG_INFO("%s: Merged %d adjacent segments, now have %d segments\n",
+        PARAKEET_VAD_LOG_INFO("%s: Merged %d adjacent segments, now have %d segments\n",
                          __func__, merged_count, (int) speeches.size());
     }
 
     // Double-check for minimum speech duration
     for (int i = 0; i < (int) speeches.size(); i++) {
         if (speeches[i].end - speeches[i].start < min_speech_samples) {
-            WHISPER_LOG_INFO("%s: Removing segment %d (too short: %d samples)\n",
+            PARAKEET_VAD_LOG_INFO("%s: Removing segment %d (too short: %d samples)\n",
                             __func__, i, speeches[i].end - speeches[i].start);
 
             speeches.erase(speeches.begin() + i);
@@ -1367,15 +1365,15 @@ struct whisper_vad_segments * whisper_vad_segments_from_probs(
         }
     }
 
-    WHISPER_LOG_INFO("%s: Final speech segments after filtering: %d\n", __func__, (int) speeches.size());
+    PARAKEET_VAD_LOG_INFO("%s: Final speech segments after filtering: %d\n", __func__, (int) speeches.size());
 
     // Allocate final segments
-    std::vector<whisper_vad_segment> segments;
+    std::vector<parakeet_vad_segment> segments;
     if (speeches.size() > 0) {
         try {
             segments.resize(speeches.size());
         } catch (const std::bad_alloc &) {
-            WHISPER_LOG_ERROR("%s: failed to allocate memory for final segments\n", __func__);
+            PARAKEET_VAD_LOG_ERROR("%s: failed to allocate memory for final segments\n", __func__);
             return nullptr;
         }
     }
@@ -1419,13 +1417,13 @@ struct whisper_vad_segments * whisper_vad_segments_from_probs(
         segments[i].start = samples_to_cs(speeches[i].start);
         segments[i].end   = samples_to_cs(speeches[i].end);
 
-        WHISPER_LOG_INFO("%s: VAD segment %d: start = %.2f, end = %.2f (duration: %.2f)\n",
+        PARAKEET_VAD_LOG_INFO("%s: VAD segment %d: start = %.2f, end = %.2f (duration: %.2f)\n",
                         __func__, i, segments[i].start/100.0, segments[i].end/100.0, (segments[i].end - segments[i].start)/100.0);
     }
 
-    whisper_vad_segments * vad_segments = new whisper_vad_segments;
+    parakeet_vad_segments * vad_segments = new parakeet_vad_segments;
     if (vad_segments == NULL) {
-        WHISPER_LOG_ERROR("%s: failed to allocate memory for whisper_vad_segments\n", __func__);
+        PARAKEET_VAD_LOG_ERROR("%s: failed to allocate memory for parakeet_vad_segments\n", __func__);
         return nullptr;
     }
 
@@ -1434,20 +1432,20 @@ struct whisper_vad_segments * whisper_vad_segments_from_probs(
     return vad_segments;
 }
 
-struct whisper_vad_segments * whisper_vad_segments_from_samples(
-        whisper_vad_context * vctx,
-        whisper_vad_params params,
+struct parakeet_vad_segments * parakeet_vad_segments_from_samples(
+        parakeet_vad_context * vctx,
+        parakeet_vad_params params,
         const float * samples,
         int n_samples) {
-    WHISPER_LOG_INFO("%s: detecting speech timestamps in %d samples\n", __func__, n_samples);
-    if (!whisper_vad_detect_speech(vctx, samples, n_samples)) {
-        WHISPER_LOG_ERROR("%s: failed to detect speech\n", __func__);
+    PARAKEET_VAD_LOG_INFO("%s: detecting speech timestamps in %d samples\n", __func__, n_samples);
+    if (!parakeet_vad_detect_speech(vctx, samples, n_samples)) {
+        PARAKEET_VAD_LOG_ERROR("%s: failed to detect speech\n", __func__);
         return nullptr;
     }
-    return whisper_vad_segments_from_probs(vctx, params);
+    return parakeet_vad_segments_from_probs(vctx, params);
 }
 
-void whisper_vad_free(whisper_vad_context * ctx) {
+void parakeet_vad_free(parakeet_vad_context * ctx) {
     if (ctx) {
         if (ctx->buffer) {
             ggml_backend_buffer_free(ctx->buffer);
@@ -1474,74 +1472,30 @@ void whisper_vad_free(whisper_vad_context * ctx) {
     }
 }
 
-void whisper_vad_free_segments(whisper_vad_segments * segments) {
+void parakeet_vad_free_segments(parakeet_vad_segments * segments) {
     if (segments) {
         delete segments;
     }
 }
 
-const char * whisper_print_system_info(void) {
-    static std::string s;
-
-    s  = "";
-    s += "WHISPER : ";
-    for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
-        auto * reg = ggml_backend_reg_get(i);
-        auto * get_features_fn = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
-        if (get_features_fn) {
-            ggml_backend_feature * features = get_features_fn(reg);
-            s += ggml_backend_reg_name(reg);
-            s += " : ";
-            for (; features->name; features++) {
-                s += features->name;
-                s += " = ";
-                s += features->value;
-                s += " | ";
-            }
-        }
-    }
-    return s.c_str();
-}
-
-void whisper_log_set(ggml_log_callback log_callback, void * user_data) {
-    g_state.log_callback = log_callback ? log_callback : whisper_log_callback_default;
-    g_state.log_callback_user_data = user_data;
-    ggml_log_set(g_state.log_callback, g_state.log_callback_user_data);
-}
-
-const char * whisper_version(void) {
-    return WHISPER_VERSION;
-}
-
 GGML_ATTRIBUTE_FORMAT(2, 3)
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((visibility("hidden")))
-#endif
-void whisper_log_internal(ggml_log_level level, const char * format, ...) {
+static void parakeet_vad_log_internal(ggml_log_level level, const char * format, ...) {
+    ggml_log_callback log_callback = nullptr;
+    void * log_callback_user_data = nullptr;
+    ggml_log_get(&log_callback, &log_callback_user_data);
+
     va_list args;
     va_start(args, format);
     char buffer[1024];
     int len = vsnprintf(buffer, 1024, format, args);
     if (len < 1024) {
-        g_state.log_callback(level, buffer, g_state.log_callback_user_data);
+        log_callback(level, buffer, log_callback_user_data);
     } else {
         char* buffer2 = new char[len+1];
         vsnprintf(buffer2, len+1, format, args);
         buffer2[len] = 0;
-        g_state.log_callback(level, buffer2, g_state.log_callback_user_data);
+        log_callback(level, buffer2, log_callback_user_data);
         delete[] buffer2;
     }
     va_end(args);
-}
-
-static void whisper_log_callback_default(ggml_log_level level, const char * text, void * user_data) {
-    (void) level;
-    (void) user_data;
-#ifndef WHISPER_DEBUG
-    if (level == GGML_LOG_LEVEL_DEBUG) {
-        return;
-    }
-#endif
-    fputs(text, stderr);
-    fflush(stderr);
 }

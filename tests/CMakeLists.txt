@@ -13,7 +13,7 @@ set_tests_properties(${UTF8_TEST} PROPERTIES LABELS "unit")
 set(VAD_TEST test-vad)
 add_executable(${VAD_TEST} ${VAD_TEST}.cpp)
 target_include_directories(${VAD_TEST} PRIVATE ../include ../ggml/include ../examples)
-target_link_libraries(${VAD_TEST} PRIVATE common)
+target_link_libraries(${VAD_TEST} PRIVATE parakeet common)
 target_compile_definitions(${VAD_TEST} PRIVATE
     VAD_MODEL_PATH="${PROJECT_SOURCE_DIR}/models/for-tests-silero-v6.2.0-ggml.bin"
     SAMPLE_PATH="${PROJECT_SOURCE_DIR}/samples/jfk.wav")

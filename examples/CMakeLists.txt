@@ -10,10 +10,10 @@ set(TARGET common)
 
 unset(COMMON_EXTRA_LIBS)
 
-if (WHISPER_COMMON_FFMPEG)
+if (PARAKEET_COMMON_FFMPEG)
     # As of cmake 3.27, there is no official cmake support for FindFFmpeg.
     # Consequnelty we added a FindFFmpeg.cmake script the cmake subfolder:
-    # whisper.cpp does not need the full ffmpeg libs, just AVFORMAT AVCODEC AVUTIL SWRESAMPLE
+    # parakeet.cpp does not need the full ffmpeg libs, just AVFORMAT AVCODEC AVUTIL SWRESAMPLE
     # libswresample  performs highly optimized audio resampling, rematrixing and sample format conversion operations
     # libavcodec provides a generic encoding/decoding framework and contains multiple decoders and encoders for audio, video and subtitle streams, and several bitstream filters.
     # libavformat provides a generic framework for multiplexing and demultiplexing (muxing and demuxing) audio, video and subtitle streams.
@@ -29,7 +29,7 @@ if (WHISPER_COMMON_FFMPEG)
     message(STATUS "Found avformat           ${AVFORMAT_VERSION}")
 
     include_directories(${FFMPEG_INCLUDE_DIRS})
-    add_compile_definitions(WHISPER_COMMON_FFMPEG)
+    add_compile_definitions(PARAKEET_COMMON_FFMPEG)
 
     list(APPEND COMMON_EXTRA_LIBS ${FFMPEG_LIBRARIES})
 
@@ -42,14 +42,14 @@ add_library(${TARGET} STATIC
     common.cpp
     common-ggml.h
     common-ggml.cpp
-    common-whisper.h
-    common-whisper.cpp
+    common-audio.h
+    common-audio.cpp
     ${COMMON_SOURCES_FFMPEG}
     )
 
 include(DefaultTargetOptions)
 
-target_link_libraries(${TARGET} PRIVATE whisper ${COMMON_EXTRA_LIBS} ${CMAKE_DL_LIBS})
+target_link_libraries(${TARGET} PRIVATE parakeet ${COMMON_EXTRA_LIBS} ${CMAKE_DL_LIBS})
 
 set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
@@ -58,6 +58,6 @@ set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
-add_subdirectory(vad-speech-segments)
+add_subdirectory(parakeet-vad-speech-segments)
 add_subdirectory(parakeet-cli)
 add_subdirectory(parakeet-quantize)

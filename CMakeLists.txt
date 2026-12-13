@@ -1,26 +1,26 @@
 cmake_minimum_required(VERSION 3.5) # for add_link_options and implicit target directories.
-project("whisper.cpp" C CXX)
+project("parakeet.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
-### whisper.cpp version
-set(WHISPER_VERSION_MAJOR 1)
-set(WHISPER_VERSION_MINOR 9)
-set(WHISPER_VERSION_PATCH 6)
-set(WHISPER_VERSION_BASE "${WHISPER_VERSION_MAJOR}.${WHISPER_VERSION_MINOR}.${WHISPER_VERSION_PATCH}")
+### parakeet.cpp version
+set(PARAKEET_VERSION_MAJOR 1)
+set(PARAKEET_VERSION_MINOR 9)
+set(PARAKEET_VERSION_PATCH 6)
+set(PARAKEET_VERSION_BASE "${PARAKEET_VERSION_MAJOR}.${PARAKEET_VERSION_MINOR}.${PARAKEET_VERSION_PATCH}")
 
 # whether this is a development/nightly build
 # set this to OFF when making a release from a release tag (vX.Y.Z)
 # ref: https://github.com/ggml-org/ggml/discussions/1579
-option(WHISPER_BUILD_IS_DEV "whisper: dev build" ON)
+option(PARAKEET_BUILD_IS_DEV "parakeet: dev build" ON)
 
-if (WHISPER_BUILD_IS_DEV)
-    set(WHISPER_VERSION "${WHISPER_VERSION_BASE}-dev")
+if (PARAKEET_BUILD_IS_DEV)
+    set(PARAKEET_VERSION "${PARAKEET_VERSION_BASE}-dev")
 else()
     # TODO: check that the current commit is tagged correctly according to the version specified above
-    set(WHISPER_VERSION "${WHISPER_VERSION_BASE}")
+    set(PARAKEET_VERSION "${PARAKEET_VERSION_BASE}")
 endif()
 
-message(STATUS "whisper.cpp version: ${WHISPER_VERSION}")
+message(STATUS "parakeet.cpp version: ${PARAKEET_VERSION}")
 
 #set(CMAKE_WARN_DEPRECATED YES)
 set(CMAKE_WARN_UNUSED_CLI YES)
@@ -39,11 +39,11 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    set(WHISPER_STANDALONE ON)
+    set(PARAKEET_STANDALONE ON)
 
     include(git-vars)
 else()
-    set(WHISPER_STANDALONE OFF)
+    set(PARAKEET_STANDALONE OFF)
 endif()
 
 if (EMSCRIPTEN)
@@ -52,10 +52,8 @@ if (EMSCRIPTEN)
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-    option(WHISPER_WASM_SINGLE_FILE "whisper: embed WASM inside the generated whisper.js" ON)
-
     # TODO: without these, we get the following error:
-    #       wasm-ld: error: --shared-memory is disallowed by whisper.cpp.o because it was not compiled with 'atomics' or 'bulk-memory' features.
+    #       wasm-ld: error: --shared-memory is disallowed by parakeet.cpp.o because it was not compiled with 'atomics' or 'bulk-memory' features.
     set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -pthread")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
 
@@ -78,65 +76,36 @@ option(BUILD_SHARED_LIBS "build shared libraries" ${BUILD_SHARED_LIBS_DEFAULT})
 #
 
 # debug
-option(WHISPER_ALL_WARNINGS           "whisper: enable all compiler warnings"                   ON)
-option(WHISPER_ALL_WARNINGS_3RD_PARTY "whisper: enable all compiler warnings in 3rd party libs" OFF)
+option(PARAKEET_ALL_WARNINGS           "parakeet: enable all compiler warnings"                   ON)
+option(PARAKEET_ALL_WARNINGS_3RD_PARTY "parakeet: enable all compiler warnings in 3rd party libs" OFF)
 
 # build
-option(WHISPER_FATAL_WARNINGS   "whisper: enable -Werror flag"                    OFF)
-option(WHISPER_USE_SYSTEM_GGML  "whisper: use system-installed GGML library"      OFF)
-option(WHISPER_USE_SYSTEM_LLAMA "whisper: use system-installed llama.cpp library" OFF)
-
-if (WHISPER_USE_SYSTEM_LLAMA AND NOT WHISPER_USE_SYSTEM_GGML)
-    message(STATUS "WHISPER_USE_SYSTEM_LLAMA=ON: setting WHISPER_USE_SYSTEM_GGML=ON")
-    set(WHISPER_USE_SYSTEM_GGML ON CACHE BOOL "" FORCE)
-endif()
+option(PARAKEET_FATAL_WARNINGS   "parakeet: enable -Werror flag"                    OFF)
+option(PARAKEET_USE_SYSTEM_GGML  "parakeet: use system-installed GGML library"      OFF)
 
 # sanitizers
-option(WHISPER_SANITIZE_THREAD    "whisper: enable thread sanitizer"    OFF)
-option(WHISPER_SANITIZE_ADDRESS   "whisper: enable address sanitizer"   OFF)
-option(WHISPER_SANITIZE_UNDEFINED "whisper: enable undefined sanitizer" OFF)
+option(PARAKEET_SANITIZE_THREAD    "parakeet: enable thread sanitizer"    OFF)
+option(PARAKEET_SANITIZE_ADDRESS   "parakeet: enable address sanitizer"   OFF)
+option(PARAKEET_SANITIZE_UNDEFINED "parakeet: enable undefined sanitizer" OFF)
 
 # extra artifacts
-option(WHISPER_BUILD_TESTS    "whisper: build tests"          ${WHISPER_STANDALONE})
-option(WHISPER_BUILD_EXAMPLES "whisper: build examples"       ${WHISPER_STANDALONE})
-option(WHISPER_BUILD_SERVER   "whisper: build server example" ${WHISPER_STANDALONE})
+option(PARAKEET_BUILD_TESTS    "parakeet: build tests"          ${PARAKEET_STANDALONE})
+option(PARAKEET_BUILD_EXAMPLES "parakeet: build examples"       ${PARAKEET_STANDALONE})
 
 # 3rd party libs
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
-    option(WHISPER_COMMON_FFMPEG "whisper: examples link with ffmpeg libs in order to decode more audio formats" OFF)
+    option(PARAKEET_COMMON_FFMPEG "parakeet: examples link with ffmpeg libs in order to decode more audio formats" OFF)
 endif()
 
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
 
 # override ggml options
-set(GGML_SANITIZE_THREAD    ${WHISPER_SANITIZE_THREAD})
-set(GGML_SANITIZE_ADDRESS   ${WHISPER_SANITIZE_ADDRESS})
-set(GGML_SANITIZE_UNDEFINED ${WHISPER_SANITIZE_UNDEFINED})
-set(GGML_ALL_WARNINGS       ${WHISPER_ALL_WARNINGS})
-set(GGML_FATAL_WARNINGS     ${WHISPER_FATAL_WARNINGS})
-
-# transition helpers
-macro (whisper_option_depr TYPE OLD NEW)
-    if (DEFINED ${OLD})
-        message(${TYPE} "${OLD} is deprecated and will be removed in the future.\nUse ${NEW} instead\n")
-        set(${NEW} ${${OLD}} CACHE BOOL "" FORCE)
-        unset(${OLD} CACHE)
-    endif()
-endmacro()
-
-whisper_option_depr(FATAL_ERROR WHISPER_CUBLAS              GGML_CUDA)
-whisper_option_depr(WARNING     WHISPER_CUDA                GGML_CUDA)
-whisper_option_depr(WARNING     WHISPER_KOMPUTE             GGML_KOMPUTE)
-whisper_option_depr(WARNING     WHISPER_METAL               GGML_METAL)
-whisper_option_depr(WARNING     WHISPER_METAL_EMBED_LIBRARY GGML_METAL_EMBED_LIBRARY)
-whisper_option_depr(WARNING     WHISPER_NATIVE              GGML_NATIVE)
-whisper_option_depr(WARNING     WHISPER_OPENMP              GGML_OPENMP)
-whisper_option_depr(WARNING     WHISPER_RPC                 GGML_RPC)
-whisper_option_depr(WARNING     WHISPER_SYCL                GGML_SYCL)
-whisper_option_depr(WARNING     WHISPER_SYCL_F16            GGML_SYCL_F16)
-whisper_option_depr(WARNING     WHISPER_CCACHE              GGML_CCACHE)
-whisper_option_depr(WARNING     WHISPER_FFMPEG              WHISPER_COMMON_FFMPEG)
+set(GGML_SANITIZE_THREAD    ${PARAKEET_SANITIZE_THREAD})
+set(GGML_SANITIZE_ADDRESS   ${PARAKEET_SANITIZE_ADDRESS})
+set(GGML_SANITIZE_UNDEFINED ${PARAKEET_SANITIZE_UNDEFINED})
+set(GGML_ALL_WARNINGS       ${PARAKEET_ALL_WARNINGS})
+set(GGML_FATAL_WARNINGS     ${PARAKEET_FATAL_WARNINGS})
 
 if (GGML_CUDA AND NOT MSVC)
     #GGML_CUDA enabled, add the necessary compile options -Wno-deprecated-gpu-targets
@@ -148,7 +117,7 @@ endif()
 #
 
 if (NOT TARGET ggml)
-    if (WHISPER_USE_SYSTEM_GGML)
+    if (PARAKEET_USE_SYSTEM_GGML)
         find_package(ggml REQUIRED)
         if (NOT ggml_FOUND)
             message(FATAL_ERROR "System-installed GGML library not found.")
@@ -168,7 +137,7 @@ if (NOT TARGET ggml)
             #  must be at least as new as the latest toolset used by any app component.
             #  You can define _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR as an escape hatch.
             #
-            # Specifically to whisper.cpp this would cause a crash when using the Java bindings.
+            # Specifically to parakeet.cpp this would cause a crash when using the Java bindings.
             # resulting in a Invalid memory access error.
             target_compile_definitions(ggml-base PRIVATE _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
         endif()
@@ -184,58 +153,19 @@ add_subdirectory(src)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-if (NOT DEFINED WHISPER_BUILD_NUMBER)
-    set(WHISPER_BUILD_NUMBER        ${BUILD_NUMBER})
+if (NOT DEFINED PARAKEET_BUILD_NUMBER)
+    set(PARAKEET_BUILD_NUMBER        ${BUILD_NUMBER})
 endif()
-if (NOT DEFINED WHISPER_BUILD_COMMIT)
-    set(WHISPER_BUILD_COMMIT        ${BUILD_COMMIT})
+if (NOT DEFINED PARAKEET_BUILD_COMMIT)
+    set(PARAKEET_BUILD_COMMIT        ${BUILD_COMMIT})
 endif()
 
-set(WHISPER_INCLUDE_INSTALL_DIR ${CMAKE_INSTALL_INCLUDEDIR} CACHE PATH "Location of header  files")
-set(WHISPER_LIB_INSTALL_DIR     ${CMAKE_INSTALL_LIBDIR}     CACHE PATH "Location of library files")
-set(WHISPER_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location of binary  files")
-
-get_directory_property(WHISPER_TRANSIENT_DEFINES COMPILE_DEFINITIONS)
-
-set_target_properties(whisper PROPERTIES PUBLIC_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/whisper.h)
-
-install(TARGETS whisper LIBRARY PUBLIC_HEADER)
-
-target_compile_definitions(whisper PRIVATE
-    WHISPER_VERSION="${WHISPER_VERSION}"
-)
-
-set_target_properties(parakeet PROPERTIES PUBLIC_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/parakeet.h)
+set_target_properties(parakeet PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/parakeet.h;${CMAKE_CURRENT_SOURCE_DIR}/include/parakeet-vad.h")
 install(TARGETS parakeet LIBRARY PUBLIC_HEADER)
 
 target_compile_definitions(parakeet PRIVATE
-    PARAKEET_VERSION="${WHISPER_VERSION}"
+    PARAKEET_VERSION="${PARAKEET_VERSION}"
 )
-
-configure_package_config_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/whisper-config.cmake.in
-        ${CMAKE_CURRENT_BINARY_DIR}/whisper-config.cmake
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/whisper
-    PATH_VARS
-    WHISPER_INCLUDE_INSTALL_DIR
-    WHISPER_LIB_INSTALL_DIR
-    WHISPER_BIN_INSTALL_DIR )
-
-write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/whisper-config-version.cmake
-    VERSION ${WHISPER_VERSION}
-    COMPATIBILITY SameMajorVersion)
-
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/whisper-config.cmake
-              ${CMAKE_CURRENT_BINARY_DIR}/whisper-config-version.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/whisper)
-
-configure_file(cmake/whisper.pc.in
-        "${CMAKE_CURRENT_BINARY_DIR}/whisper.pc"
-        @ONLY)
-
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/whisper.pc"
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
 set(PARAKEET_INCLUDE_INSTALL_DIR ${CMAKE_INSTALL_INCLUDEDIR} CACHE PATH "Location of header  files")
 set(PARAKEET_LIB_INSTALL_DIR     ${CMAKE_INSTALL_LIBDIR}     CACHE PATH "Location of library files")
@@ -252,7 +182,7 @@ configure_package_config_file(
 
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/parakeet-config-version.cmake
-    VERSION ${WHISPER_VERSION}
+    VERSION ${PARAKEET_VERSION}
     COMPATIBILITY SameMajorVersion)
 
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/parakeet-config.cmake
@@ -270,12 +200,12 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/parakeet.pc"
 # programs, examples and tests
 #
 
-if (WHISPER_BUILD_TESTS AND NOT CMAKE_JS_VERSION)
+if (PARAKEET_BUILD_TESTS AND NOT CMAKE_JS_VERSION)
     include(CTest)
     add_subdirectory(tests)
 endif ()
 
-if (WHISPER_BUILD_EXAMPLES)
+if (PARAKEET_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
@@ -296,19 +226,9 @@ if (MSVC)
         endif()
     endfunction()
 
-    if (WHISPER_BUILD_EXAMPLES)
-        disable_msvc_warnings(whisper)
+    if (PARAKEET_BUILD_EXAMPLES)
+        disable_msvc_warnings(parakeet)
         disable_msvc_warnings(common)
-        disable_msvc_warnings(common-sdl)
-        disable_msvc_warnings(lsp)
-        disable_msvc_warnings(wchess-core)
-        disable_msvc_warnings(whisper-command)
-        disable_msvc_warnings(whisper-cli)
-        disable_msvc_warnings(whisper-server)
-        disable_msvc_warnings(whisper-stream)
-        disable_msvc_warnings(whisper-talk-llama)
-        disable_msvc_warnings(whisper-bench)
-        disable_msvc_warnings(quantize)
-        disable_msvc_warnings(vad-speech-segments)
+        disable_msvc_warnings(parakeet-vad-speech-segments)
     endif()
 endif()

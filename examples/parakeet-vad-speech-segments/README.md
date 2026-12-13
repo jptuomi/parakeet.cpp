@@ -1,4 +1,4 @@
-# whisper.cpp/examples/vad-speech-segments
+# parakeet.cpp/examples/parakeet-vad-speech-segments
 
 This examples demonstrates how to use a VAD (Voice Activity Detection) model to
 segment an audio file into speech segments.
@@ -7,14 +7,14 @@ segment an audio file into speech segments.
 The example can be built using the following command:
 ```console
 cmake -S . -B build
-cmake --build build -j8 --target vad-speech-segments
+cmake --build build -j8 --target parakeet-vad-speech-segments
 ```
 
 ### Running the example
 The examples can be run using the following command, which uses a model
 that we use internally for testing:
 ```console
-./build/bin/vad-speech-segments \
+./build/bin/parakeet-vad-speech-segments \
     --vad-model models/for-tests-silero-v6.2.0-ggml.bin \
     --file samples/jfk.wav \
     --no-prints
@@ -26,14 +26,14 @@ Speech segment 2: start = 4.00, end = 4.35
 Speech segment 3: start = 5.38, end = 7.65
 Speech segment 4: start = 8.16, end = 10.59
 ```
-To see more output from whisper.cpp remove the `--no-prints` argument.
+To see more output remove the `--no-prints` argument.
 
 
 ### Command line options
 ```console
-./build/bin/vad-speech-segments --help
+./build/bin/parakeet-vad-speech-segments --help
 
-usage: ./build/bin/vad-speech-segments [options] file
+usage: ./build/bin/parakeet-vad-speech-segments [options] file
 supported audio formats: flac, mp3, ogg, wav
 
 options:

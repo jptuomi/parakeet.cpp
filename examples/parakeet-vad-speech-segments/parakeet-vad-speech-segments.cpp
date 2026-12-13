@@ -1,7 +1,7 @@
 #include "common.h"
-#include "common-whisper.h"
+#include "common-audio.h"
 
-#include "whisper.h"
+#include "parakeet-vad.h"
 
 #include <cstdio>
 #include <cfloat>
@@ -94,7 +94,7 @@ int main(int argc, char ** argv) {
     }
 
     if (cli_params.no_prints) {
-        whisper_log_set(cb_log_disable, NULL);
+        parakeet_log_set(cb_log_disable, NULL);
     }
 
     // Load the input sample audio file.
@@ -106,45 +106,45 @@ int main(int argc, char ** argv) {
     }
 
     // Initialize the context which loads the VAD model.
-    struct whisper_vad_context_params ctx_params = whisper_vad_default_context_params();
+    struct parakeet_vad_context_params ctx_params = parakeet_vad_default_context_params();
     ctx_params.n_threads  = cli_params.n_threads;
     ctx_params.use_gpu    = cli_params.use_gpu;
-    struct whisper_vad_context * vctx = whisper_vad_init_from_file_with_params(
+    struct parakeet_vad_context * vctx = parakeet_vad_init_from_file_with_params(
             cli_params.vad_model.c_str(),
             ctx_params);
     if (vctx == nullptr) {
-        fprintf(stderr, "error: failed to initialize whisper context\n");
+        fprintf(stderr, "error: failed to initialize the VAD context\n");
         return 2;
     }
 
     // Detect speech in the input audio file.
-    if (!whisper_vad_detect_speech(vctx, pcmf32.data(), pcmf32.size())) {
+    if (!parakeet_vad_detect_speech(vctx, pcmf32.data(), pcmf32.size())) {
         fprintf(stderr, "error: failed to detect speech\n");
         return 3;
     }
 
     // Get the the vad segments using the probabilities that have been computed
-    // previously and stored in the whisper_vad_context.
-    struct whisper_vad_params params = whisper_vad_default_params();
+    // previously and stored in the parakeet_vad_context.
+    struct parakeet_vad_params params = parakeet_vad_default_params();
     params.threshold = cli_params.vad_threshold;
     params.min_speech_duration_ms = cli_params.vad_min_speech_duration_ms;
     params.min_silence_duration_ms = cli_params.vad_min_silence_duration_ms;
     params.max_speech_duration_s = cli_params.vad_max_speech_duration_s;
     params.speech_pad_ms = cli_params.vad_speech_pad_ms;
     params.samples_overlap = cli_params.vad_samples_overlap;
-    struct whisper_vad_segments * segments = whisper_vad_segments_from_probs(vctx, params);
+    struct parakeet_vad_segments * segments = parakeet_vad_segments_from_probs(vctx, params);
 
     printf("\n");
-    printf("Detected %d speech segments:\n", whisper_vad_segments_n_segments(segments));
-    for (int i = 0; i < whisper_vad_segments_n_segments(segments); ++i) {
+    printf("Detected %d speech segments:\n", parakeet_vad_segments_n_segments(segments));
+    for (int i = 0; i < parakeet_vad_segments_n_segments(segments); ++i) {
         printf("Speech segment %d: start = %.2f, end = %.2f\n", i,
-               whisper_vad_segments_get_segment_t0(segments, i),
-               whisper_vad_segments_get_segment_t1(segments, i));
+               parakeet_vad_segments_get_segment_t0(segments, i),
+               parakeet_vad_segments_get_segment_t1(segments, i));
     }
     printf("\n");
 
-    whisper_vad_free_segments(segments);
-    whisper_vad_free(vctx);
+    parakeet_vad_free_segments(segments);
+    parakeet_vad_free(vctx);
 
     return 0;
 }
