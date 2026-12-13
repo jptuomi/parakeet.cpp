@@ -1761,6 +1761,9 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
         ggml_set_input(local_mask);
     }
 
+    // true when the encoder runs on the CPU backend (no GPU in use)
+    const bool cpu_encoder = pstate.backends.size() == 1 && !parakeet_backend_is_gpu(pstate.backends[0]);
+
     const int n_head_pos = hparams.n_audio_head;
     const bool pos_cached = !local_attn && pstate.pos_cache_use && pstate.pos_cache_window >= window_size;
     const bool pos_fill   = !local_attn && pstate.pos_cache_use && !pos_cached &&
@@ -2025,11 +2028,20 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
 
                 struct ggml_tensor * attn_scores = ggml_add(ctx0, content_scores, rel_pos_scores);
                 ggml_format_name(attn_scores, "enc_%d_attn_scores", il);
-                attn_scores = ggml_scale(ctx0, attn_scores, 1.0f / std::sqrt(d_head));
-                attn_scores = ggml_add(ctx0, attn_scores, attn_mask);
-                ggml_format_name(attn_scores, "enc_%d_attn_scores_scaled", il);
+                struct ggml_tensor * probs;
+                if (cpu_encoder) {
+                    // scale and mask inside the softmax: the same arithmetic
+                    // in one pass over the scores instead of three
+                    probs = ggml_soft_max_ext(ctx0, attn_scores, attn_mask, 1.0f / std::sqrt(d_head), 0.0f);
+                } else {
+                    // a GPU's fused kernel rounds differently, which changes
+                    // the text at near ties, so the steps stay separate there
+                    attn_scores = ggml_scale(ctx0, attn_scores, 1.0f / std::sqrt(d_head));
+                    attn_scores = ggml_add(ctx0, attn_scores, attn_mask);
+                    ggml_format_name(attn_scores, "enc_%d_attn_scores_scaled", il);
 
-                struct ggml_tensor * probs = ggml_soft_max(ctx0, attn_scores);
+                    probs = ggml_soft_max(ctx0, attn_scores);
+                }
                 ggml_format_name(probs, "enc_%d_attn_probs", il);
 
                 V_cur = ggml_cont(ctx0, ggml_permute(ctx0, V_cur, 1, 2, 0, 3));
