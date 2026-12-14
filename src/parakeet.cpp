@@ -2094,7 +2094,10 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
             ggml_format_name(cur, "enc_%d_conv_1d_dw", il);
 
             cur = ggml_sub(ctx0, cur, layer.conv_bn_mean);
-            struct ggml_tensor * std = ggml_sqrt(ctx0, layer.conv_bn_var);
+            // BatchNorm1d divides by sqrt(running_var + eps), eps = 1e-5 as in
+            // NeMo. Without eps a channel whose running_var is near zero is
+            // scaled up by orders of magnitude.
+            struct ggml_tensor * std = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, layer.conv_bn_var, 1.0f, 1e-5f));
             cur = ggml_div(ctx0, cur, std);
             cur = ggml_add(ctx0, ggml_mul(ctx0, cur, layer.conv_bn_w), layer.conv_bn_b);
             ggml_format_name(cur, "enc_%d_conv_bn", il);
