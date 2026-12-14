@@ -9,6 +9,7 @@ It is not affiliated with NVIDIA, with the whisper.cpp project, or with other pr
 ## What is here
 
 - `src/parakeet.cpp`, `include/parakeet.h`: the Parakeet TDT model (encoder, prediction network, joint, greedy TDT decoding, token timestamps).
+- `src/parakeet-phrase-boost.cpp`: phrase boosting for the decoder, ported from transcribe.cpp.
 - `src/parakeet-vad.cpp`, `include/parakeet-vad.h`: the Silero VAD (`parakeet_vad_*`), moved out of upstream's `whisper.cpp`.
 - `ggml/`: the tensor library, as vendored by whisper.cpp, with two small changes listed below.
 - `examples/parakeet-cli`, `examples/parakeet-quantize`, `examples/parakeet-vad-speech-segments`.
@@ -47,6 +48,18 @@ The `libggml-cpu-*` libraries must then ship next to the program. On the i5-1140
 
 Run under Intel SDE it picks the matching library for Nehalem, Sandy Bridge, Haswell, Skylake-X, Ice Lake, Alder Lake and Sapphire Rapids, and gives the same text on each. On real machines (AWS, 2026-12-13) it picked `zen4` on an AMD EPYC 9R14 (Zen 4) under Linux and `icelake` under Windows, where MSVC builds no `zen4`; `haswell` on an EPYC 7R32 (Zen 2); `sapphirerapids` on a Xeon 8488C; and `skylakex` on a Xeon 8259CL whose hypervisor shows the guest only base AVX-512.
 
+### Phrase boosting
+
+Names and domain words the model rarely saw can be boosted: a text file with one phrase per line, `#` for comments.
+
+```sh
+./build/bin/parakeet-cli -m models/parakeet-v3-q8_0.bin --phrases phrases.txt --phrase-boost 3.0 audio.wav
+```
+
+Each token that continues a phrase the model has already begun gets the score added to its logit before the greedy pick, from the phrase's second token on; a match that breaks gives its bonus back (`parakeet_set_phrase_boost()` in `parakeet.h`, shallow fusion over an Aho-Corasick automaton, the same as in transcribe.cpp). The model has to start a phrase itself, so a name does not replace unrelated speech, and blank frames stay blank. Phrases also match with the case of their first letter flipped. The default score is 3.0, as in transcribe.cpp.
+
+With 573 phrases (device names, rooms, command verbs) and a Swedish fine-tune of v3, on 144 reviewed smart-home commands: 10.2% WER without, 7.0% with, at the same speed (measured with the conformer BatchNorm eps fix, which that model needs).
+
 ## What the fork changes
 
 Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
@@ -59,8 +72,9 @@ Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **ggml:** tinyBLAS takes f32 matrix products of any size. Waiting threads yield after a bounded spin, and pause on MSVC, where the spin-wait was an empty loop. This one follows a patch in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
 - **ggml Vulkan:** runs on Mali (Android) without crashing. It is slower than the CPU there, so it is not worth using.
 - **ggml, MSVC:** with `GGML_CPU_ALL_VARIANTS`, a CPU with AVX-512 but without VBMI (Skylake-X, Cascade Lake) no longer loads a backend built with VBMI.
+- **Phrase boosting** (above), and `parakeet_tokenize()` splits text with SentencePiece BPE merges instead of by longest match, so it gives the pieces the model writes.
 
-On CPU the text is identical to upstream.
+Without phrases, on CPU the text is identical to upstream.
 
 ## Measurements
 
