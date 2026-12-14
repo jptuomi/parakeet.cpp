@@ -3100,33 +3100,53 @@ static bool log_mel_spectrogram(
     return true;
 }
 
+// SentencePiece BPE: start from single characters and keep merging the
+// adjacent pair whose concatenation is a piece, best score first, leftmost on
+// a tie. The ggml file carries no scores, but in a SentencePiece BPE
+// vocabulary the score falls as the id rises (pieces are stored in merge
+// order), so the lowest id wins. A character the vocabulary lacks becomes the
+// unknown token. This gives the pieces the model itself writes, which a
+// longest-match split often does not ("▁tän d" for "▁t änd").
 static std::vector<parakeet_vocab::id> tokenize(const parakeet_vocab & vocab, const std::string & text) {
-    std::vector<parakeet_vocab::id> tokens;
     const std::string normalized = sentencepiece_normalize(text);
 
-    size_t i = 0;
-    while (i < normalized.size()) {
-        const size_t remaining = normalized.size() - i;
-        const size_t max_len = std::min(vocab.max_token_length, remaining);
+    std::vector<std::string> symbols;
+    for (size_t i = 0; i < normalized.size();) {
+        const size_t len = std::min((size_t) utf8_codepoint_len(static_cast<unsigned char>(normalized[i])), normalized.size() - i);
+        symbols.push_back(normalized.substr(i, len));
+        i += len;
+    }
 
-        bool found = false;
-        for (size_t len = max_len; len > 0; --len) {
-            const auto it = vocab.token_to_id.find(normalized.substr(i, len));
-            if (it != vocab.token_to_id.end() && !is_sentencepiece_control(it->first)) {
-                tokens.push_back(it->second);
-                i += len;
-                found = true;
-                break;
+    const auto piece_id = [&vocab](const std::string & piece) -> parakeet_vocab::id {
+        const auto it = vocab.token_to_id.find(piece);
+        return (it == vocab.token_to_id.end() || is_sentencepiece_control(it->first)) ? -1 : it->second;
+    };
+
+    while (symbols.size() > 1) {
+        int best = -1;
+        parakeet_vocab::id best_id = 0;
+        for (size_t i = 0; i + 1 < symbols.size(); ++i) {
+            const parakeet_vocab::id id = piece_id(symbols[i] + symbols[i + 1]);
+            if (id >= 0 && (best < 0 || id < best_id)) {
+                best    = (int) i;
+                best_id = id;
             }
         }
+        if (best < 0) {
+            break;
+        }
+        symbols[best] += symbols[best + 1];
+        symbols.erase(symbols.begin() + best + 1);
+    }
 
-        if (!found) {
-            if (vocab.token_unk >= 0) {
-                tokens.push_back(vocab.token_unk);
-            }
-
-            const unsigned char c = static_cast<unsigned char>(normalized[i]);
-            i += utf8_codepoint_len(c);
+    std::vector<parakeet_vocab::id> tokens;
+    tokens.reserve(symbols.size());
+    for (const std::string & symbol : symbols) {
+        const parakeet_vocab::id id = piece_id(symbol);
+        if (id >= 0) {
+            tokens.push_back(id);
+        } else if (vocab.token_unk >= 0) {
+            tokens.push_back(vocab.token_unk);
         }
     }
 
