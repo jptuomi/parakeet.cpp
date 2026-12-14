@@ -58,7 +58,7 @@ Names and domain words the model rarely saw can be boosted: a text file with one
 
 Each token that continues a phrase the model has already begun gets the score added to its logit before the greedy pick, from the phrase's second token on; a match that breaks gives its bonus back (`parakeet_set_phrase_boost()` in `parakeet.h`, shallow fusion over an Aho-Corasick automaton, the same as in transcribe.cpp). The model has to start a phrase itself, so a name does not replace unrelated speech, and blank frames stay blank. Phrases also match with the case of their first letter flipped. The default score is 3.0, as in transcribe.cpp.
 
-With 573 phrases (device names, rooms, command verbs) and a Swedish fine-tune of v3, on 144 reviewed smart-home commands: 10.2% WER without, 7.0% with, at the same speed (measured with the conformer BatchNorm eps fix, which that model needs).
+On a Swedish fine-tune of v3 with 573 phrases it takes the word error rate on voice commands from 10.2% to 7.0% at the same speed; see [Measurements](#measurements).
 
 ## What the fork changes
 
@@ -72,9 +72,10 @@ Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **ggml:** tinyBLAS takes f32 matrix products of any size. Waiting threads yield after a bounded spin, and pause on MSVC, where the spin-wait was an empty loop. This one follows a patch in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
 - **ggml Vulkan:** runs on Mali (Android) without crashing. It is slower than the CPU there, so it is not worth using.
 - **ggml, MSVC:** with `GGML_CPU_ALL_VARIANTS`, a CPU with AVX-512 but without VBMI (Skylake-X, Cascade Lake) no longer loads a backend built with VBMI.
+- **BatchNorm with eps.** The conformer convolution module divided by `sqrt(running_var)`; NeMo divides by `sqrt(running_var + 1e-5)`. Stock v3 has two channels with a near-zero running variance and barely notices, but fine-tunes can have hundreds, and then whole words disappear.
 - **Phrase boosting** (above), and `parakeet_tokenize()` splits text with SentencePiece BPE merges instead of by longest match, so it gives the pieces the model writes.
 
-Without phrases, on CPU the text is identical to upstream.
+Without phrases, on CPU the text is identical to upstream except where the BatchNorm eps matters: 1 of 292 LibriSpeech test-clean transcripts with stock v3, a name that both get wrong.
 
 ## Measurements
 
@@ -120,7 +121,22 @@ The iPhone baseline is the official v1.9.6 xcframework; the fork is built with `
 
 The Windows row and the CPU-time row compare against the fork before its thread changes, where the waiting code was still upstream's. The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
 
-Not measured: CUDA, AMD and Intel GPUs, x86 without AVX2, and energy on phones.
+**Phrase boosting on a fine-tuned model (CUDA)**
+
+[KlangAI Pianissimo](https://huggingface.co/KlangAI/pianissimo-sv), a Swedish fine-tune of parakeet-tdt-0.6b-v3, on an RTX 3050 Ti Laptop GPU (4 GB). 144 short smart-home voice commands recorded in a home, 3 runs each, against human-reviewed transcripts; 573 phrases (device names, rooms, verb and device combinations). Each engine ran behind the same small Wyoming server, alone on the GPU, and the time is from the end of the audio to the transcript, so it includes the server. Measured 2026-12-14.
+
+"transcribe.cpp" is `cfa237c` with its phrase boosting and KlangAI's published Q8_0 GGUF. The fork's q8_0 and f16 files were converted from KlangAI's `.nemo` with `models/convert-parakeet-to-ggml.py`.
+
+| | WER | exact (of 144) | median | p90 | VRAM |
+|---|---|---|---|---|---|
+| transcribe.cpp Q8_0 + phrases | 7.8% | 120 | 113 ms | 195 ms | 820 MiB |
+| **this fork q8_0 + phrases** | **7.0%** | **122** | **25 ms** | **73 ms** | **774 MiB** |
+| this fork q8_0, no phrases | 10.2% | 112 | 25 ms | 73 ms | 774 MiB |
+| this fork f16 + phrases | 7.2% | 122 | 33 ms | 81 ms | 1 320 MiB |
+
+Before the BatchNorm eps fix the same q8_0 file without phrases gave 12.7%: it dropped "Tänd middagsbordet." entirely and cut "Vad blir det för mat i skolan i morgon?" to "Vad blir det för matisk?".
+
+Not measured: CUDA with stock models, AMD and Intel GPUs, x86 without AVX2, and energy on phones.
 
 ## Relation to upstream
 
